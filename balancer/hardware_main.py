@@ -19,6 +19,7 @@ import serial
 from .servo_control    import FeetechDriver
 from balancer.controllers.mpc_balancer import MPCBalancer
 from balancer.utils.kinematics import calculate_pitch_offset, inverse_kinematics_2d
+from balancer.utils import low_pass_filter
 
 ESP_PORT   = "/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.3:1.0-port0"
 SERVO_PORT = "/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.2:1.0-port0"
@@ -27,7 +28,7 @@ ESP_BAUD   = 921600
 SERVO_BAUD = 1000000
 DT         = 0.02
 
-FIXED_IMU_TARE_DEG    = -1.54   # Tare persisted in BNO086 flash (via calibration sketch)
+FIXED_IMU_TARE_DEG    = 3.27  # Tare persisted in BNO086 flash (via calibration sketch)
 FIXED_IMU_TARE_RAD=np.deg2rad(FIXED_IMU_TARE_DEG)
 MECHANICAL_PITCH_OFFSET_RAD = 0.0
 
@@ -330,12 +331,33 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
     imu_stale_warned     = False
     smoothed_height      = shared_state["target_height"]
     MAX_H_STEP           = 0.05 * DT       # max metres per control tick
+    smoothed_vel         = 0.0             # For smooth W/S acceleration
+    VEL_ALPHA            = 0.1             # 10% new velocity per tick (smooth ramp)
+    
+    # Automatic drift compensator (Integral term)
+    drift_comp_pitch     = 0.0
+    DRIFT_I_GAIN         = 0.005           # Very slow integration to find true balance point
+    DRIFT_COMP_CLAMP     = 0.025           # was 0.05 (~2.86°); tighten to ~1.43° to limit wind-up
+    DRIFT_LEAK_TC        = 2.0             # seconds — slow leak toward 0 when ~stationary
+    STATIONARY_VEL_TH    = 0.05            # |encoder vel| below this counts as "stationary"
+
+    # IMU low-pass filter state — quiet down twitchy wheel commands without
+    # adding meaningful phase lag in the balancing band (~1 Hz).
+    pitch_filt           = 0.0
+    gyro_filt            = 0.0
+    PITCH_FILT_TAU       = 0.04            # ~4 Hz cutoff
+    GYRO_FILT_TAU        = 0.02            # ~8 Hz cutoff
 
     print("\nControl thread started.")
 
     while shared_state["running"]:
         t0          = time.time()
-        target_vel  = shared_state["target_vel"]
+        
+        # Smooth the target velocity to prevent movement oscillation
+        raw_target_vel = shared_state["target_vel"]
+        smoothed_vel   = (VEL_ALPHA * raw_target_vel) + ((1.0 - VEL_ALPHA) * smoothed_vel)
+        target_vel     = smoothed_vel
+        
         turn_rpm    = shared_state["turn_rpm"]
 
         imu_age   = time.time() - robot.imu_last_update if robot.imu_last_update > 0 else 999.0
@@ -358,8 +380,36 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
 
         current_pitch_offset    = calculate_pitch_offset(smoothed_height, 0.25, 0.27)
         relative_pitch_offset   = current_pitch_offset - shared_state["initial_pitch_offset"]
-        corrected_pitch         = (robot.pitch - shared_state["imu_tare"]) \
-                                    + MECHANICAL_PITCH_OFFSET_RAD - relative_pitch_offset
+        
+        # --- Automatic Drift Compensation ---
+        # If the robot is drifting forward (vel > 0) when target is 0, we slowly add to the pitch 
+        # compensation to trick the MPC into leaning backward until the drift stops.
+        vel_error = robot.encoder_vel_mps - target_vel
+        # Only integrate when we are trying to stand still or move slowly, to avoid fighting W/S commands
+        if abs(target_vel) < 0.1:
+            drift_comp_pitch += vel_error * DT * DRIFT_I_GAIN
+            # Slow leak toward 0 when the robot is essentially stationary, so the
+            # integrator doesn't stay wound up against a small offset that has
+            # since gone away. Without this, the integrator can saturate after
+            # 5–10 s of running and drive the robot off in one direction.
+            if abs(robot.encoder_vel_mps) < STATIONARY_VEL_TH:
+                drift_comp_pitch *= max(0.0, 1.0 - DT / DRIFT_LEAK_TC)
+            drift_comp_pitch = max(-DRIFT_COMP_CLAMP,
+                                   min(DRIFT_COMP_CLAMP, drift_comp_pitch))
+
+        corrected_pitch_raw     = (robot.pitch - shared_state["imu_tare"]) \
+                                    + MECHANICAL_PITCH_OFFSET_RAD - relative_pitch_offset \
+                                    - drift_comp_pitch
+
+        # Low-pass filter pitch and gyro before they hit the MPC. Single noisy
+        # samples no longer push the wheel command around, but we keep enough
+        # bandwidth (~4–8 Hz) that real lean dynamics still pass through.
+        pitch_filt = low_pass_filter(pitch_filt, PITCH_FILT_TAU,
+                                     corrected_pitch_raw, DT)
+        gyro_filt  = low_pass_filter(gyro_filt, GYRO_FILT_TAU,
+                                     robot.gyro_y, DT)
+        corrected_pitch  = pitch_filt
+        gyro_y_for_mpc   = gyro_filt
 
         if abs(corrected_pitch) > np.deg2rad(30):
             print(f"\n[CRITICAL] Pitch {np.rad2deg(corrected_pitch):.1f}° exceeded limit!")
@@ -370,7 +420,7 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
             "floor_contact":    {"contact": True},
             "base_orientation": {
                 "pitch":            corrected_pitch,
-                "angular_velocity": np.array([0.0, robot.gyro_y, 0.0]),
+                "angular_velocity": np.array([0.0, gyro_y_for_mpc, 0.0]),
             },
             "wheel_odometry": {
                 "position": robot.encoder_pos_m,
@@ -466,7 +516,12 @@ def main():
     )
 
     print("Initializing MPC…")
-    balancer = MPCBalancer(leg_length=0.52, warm_start=True)
+    balancer = MPCBalancer(
+        leg_length=0.52,
+        warm_start=True,
+        stage_input_cost_weight=0.2,    # was 0.1 — penalize twitchy velocity commands more
+        stage_state_cost_weight=0.05,   # was 0.02 — care more about state-tracking error
+    )
     try:
         dummy = {"floor_contact": {"contact": True},
                  "base_orientation": {"pitch": 0.0, "angular_velocity": [0,0,0]},
@@ -510,10 +565,10 @@ def main():
                     shared_state["running"] = False
                     break
                 elif char == "w":
-                    shared_state["target_vel"] = 1.5
+                    shared_state["target_vel"] = 0.8
                     last_key_t = time.time()
                 elif char == "s":
-                    shared_state["target_vel"] = -1.5
+                    shared_state["target_vel"] = -0.8
                     last_key_t = time.time()
                 elif char == "a":
                     shared_state["turn_rpm"]   = 15.0
