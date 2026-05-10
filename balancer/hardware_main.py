@@ -334,12 +334,26 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
     smoothed_vel         = 0.0             # For smooth W/S acceleration
     VEL_ALPHA            = 0.1             # 10% new velocity per tick (smooth ramp)
     
-    # Automatic drift compensator (Integral term)
+    # ===================== TWO-STAGE AUTO-TARE SYSTEM ========================
+    # Stage 1: Fast integrator — quickly finds the balance correction
     drift_comp_pitch     = 0.0
-    DRIFT_I_GAIN         = 0.005           # Very slow integration to find true balance point
-    DRIFT_COMP_CLAMP     = 0.025           # was 0.05 (~2.86°); tighten to ~1.43° to limit wind-up
-    DRIFT_LEAK_TC        = 2.0             # seconds — slow leak toward 0 when ~stationary
-    STATIONARY_VEL_TH    = 0.05            # |encoder vel| below this counts as "stationary"
+    DRIFT_I_GAIN         = 0.1            # 10x faster — fixes drift in ~2s
+    DRIFT_COMP_CLAMP     = 0.05            # ~2.86° max integrator swing (radians)
+
+    # Stage 2: Permanent tare adjustment — when the integrator consistently
+    # holds a correction for TARE_ABSORB_TIME seconds, we know the drift is
+    # real (not a bump). We permanently shift imu_tare and reset the integrator.
+    TARE_ABSORB_THRESHOLD = 0.003          # ~0.17° — if integrator holds above this...
+    TARE_ABSORB_TIME      = 2.0            # ...for this many seconds...
+    TARE_ABSORB_FRACTION  = 0.7            # ...absorb 70% into permanent tare
+    tare_absorb_timer     = 0.0
+
+    # Stage 3: Position drift watchdog — if the robot has rolled continuously
+    # in one direction, immediately apply a strong correction.
+    pos_ref               = 0.0            # reference encoder position (reset on direction change)
+    pos_ref_set           = False
+    POS_DRIFT_LIMIT       = 0.15           # metres — if robot rolls this far, it's clearly drifting
+    POS_DRIFT_CORRECTION  = 0.005          # radians (~0.29°) immediate tare correction per trigger
 
     # IMU low-pass filter state — quiet down twitchy wheel commands without
     # adding meaningful phase lag in the balancing band (~1 Hz).
@@ -381,21 +395,55 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
         current_pitch_offset    = calculate_pitch_offset(smoothed_height, 0.25, 0.27)
         relative_pitch_offset   = current_pitch_offset - shared_state["initial_pitch_offset"]
         
-        # --- Automatic Drift Compensation ---
-        # If the robot is drifting forward (vel > 0) when target is 0, we slowly add to the pitch 
-        # compensation to trick the MPC into leaning backward until the drift stops.
+        # ---- STAGE 1: Fast Drift Integrator ----
+        # Watches encoder velocity error and builds a correction.
+        # If robot drifts backward (negative vel), integrator goes positive (lean forward).
+        # If robot drifts forward (positive vel), integrator goes negative (lean backward).
         vel_error = robot.encoder_vel_mps - target_vel
-        # Only integrate when we are trying to stand still or move slowly, to avoid fighting W/S commands
         if abs(target_vel) < 0.1:
-            drift_comp_pitch += vel_error * DT * DRIFT_I_GAIN
-            # Slow leak toward 0 when the robot is essentially stationary, so the
-            # integrator doesn't stay wound up against a small offset that has
-            # since gone away. Without this, the integrator can saturate after
-            # 5–10 s of running and drive the robot off in one direction.
-            if abs(robot.encoder_vel_mps) < STATIONARY_VEL_TH:
-                drift_comp_pitch *= max(0.0, 1.0 - DT / DRIFT_LEAK_TC)
+            drift_comp_pitch -= vel_error * DT * DRIFT_I_GAIN
             drift_comp_pitch = max(-DRIFT_COMP_CLAMP,
                                    min(DRIFT_COMP_CLAMP, drift_comp_pitch))
+
+        # ---- STAGE 2: Permanent Tare Absorption ----
+        # When the integrator consistently holds a significant correction,
+        # the drift is proven real. Absorb it permanently into imu_tare
+        # so the integrator resets and never winds up.
+        if abs(drift_comp_pitch) > TARE_ABSORB_THRESHOLD and abs(target_vel) < 0.1:
+            tare_absorb_timer += DT
+            if tare_absorb_timer >= TARE_ABSORB_TIME:
+                absorb_amount = drift_comp_pitch * TARE_ABSORB_FRACTION
+                shared_state["imu_tare"] += absorb_amount
+                drift_comp_pitch -= absorb_amount
+                tare_absorb_timer = 0.0
+                pos_ref = robot.encoder_pos_m   # reset position reference after tare shift
+                print(f"🎯 [AUTO-TARE] Absorbed {np.rad2deg(absorb_amount):+.3f}° → "
+                      f"new tare = {np.rad2deg(shared_state['imu_tare']):.3f}°")
+        else:
+            tare_absorb_timer = 0.0
+
+        # ---- STAGE 3: Position Drift Watchdog ----
+        # If the robot has rolled far in one direction while trying to stand still,
+        # it is obviously drifting. Immediately correct the tare.
+        if abs(target_vel) < 0.1:
+            if not pos_ref_set:
+                pos_ref = robot.encoder_pos_m
+                pos_ref_set = True
+            
+            pos_drift = robot.encoder_pos_m - pos_ref
+            if abs(pos_drift) > POS_DRIFT_LIMIT:
+                # Robot rolled too far — correct tare in the direction that stops it
+                # Positive pos_drift = rolled forward = tare needs to decrease (lean back)
+                # Negative pos_drift = rolled backward = tare needs to increase (lean forward)
+                correction = np.sign(pos_drift) * POS_DRIFT_CORRECTION
+                shared_state["imu_tare"] += correction
+                pos_ref = robot.encoder_pos_m   # reset reference
+                print(f"⚡ [POS-WATCHDOG] Rolled {pos_drift:+.3f}m → "
+                      f"tare correction {np.rad2deg(correction):+.3f}° → "
+                      f"new tare = {np.rad2deg(shared_state['imu_tare']):.3f}°")
+        else:
+            pos_ref = robot.encoder_pos_m       # reset reference while moving
+            pos_ref_set = True
 
         corrected_pitch_raw     = (robot.pitch - shared_state["imu_tare"]) \
                                     + MECHANICAL_PITCH_OFFSET_RAD - relative_pitch_offset \
