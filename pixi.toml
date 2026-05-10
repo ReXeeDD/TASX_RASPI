@@ -1,0 +1,127 @@
+[workspace]
+name    = "tasx_slam_nav"
+version = "0.2.0"
+description = "TASX Robot — LiDAR SLAM + Navigation (and MPC Balancer)"
+authors     = ["your_email@example.com"]
+channels    = ["conda-forge", "https://prefix.dev/robostack-staging"]
+
+# linux-aarch64 = Raspberry Pi (robot)
+# linux-64      = friend's Linux PC
+# win-64        = friend's Windows PC
+# robostack-staging is only needed for the `ros` env, but adding it at the
+# workspace level keeps lockfile resolution simple. It contains no packages
+# that would shadow conda-forge.
+platforms = ["linux-aarch64", "linux-64", "win-64"]
+
+# =============================================================================
+# DEFAULT ENVIRONMENT — laptop / friend
+# No robot hardware required.  Just LiDAR + SLAM + map GUI.
+#
+# Setup:    pixi install
+# Run:      pixi run navigate       (Terminal 1 — SLAM background process)
+#           pixi run map-gui        (Terminal 2 — live map + click-to-navigate)
+# =============================================================================
+
+[tasks]
+# ── SLAM + navigation (no robot hardware needed on laptop) ────────────────────
+navigate     = "python -m balancer.navigate"
+map-gui      = "python -m balancer.map_gui"
+
+# ── Robot driver (Pi only, requires hardware) ─────────────────────────────────
+drive        = { cmd = "python -m balancer.hardware_main_no_imu", description = "Non-balancing WASD driver (Pi)" }
+start        = { cmd = "python -m balancer.hardware_main",        description = "Full MPC balancer (Pi)" }
+static_slam  = { cmd = "python -m balancer.hardware_main_static_imu", description = "Static 4-leg driver WITH IMU for SLAM (Pi)" }
+
+# ── Utility ───────────────────────────────────────────────────────────────────
+test-lidar   = "python -m balancer.lidar_reader --selftest"
+map-capture  = "python map_capture.py"
+
+[dependencies]
+python = ">=3.9,<3.12"
+
+[pypi-dependencies]
+# ── Core (works everywhere) ───────────────────────────────────────────────────
+numpy         = ">=1.24"
+scipy         = ">=1.10"
+pyserial      = "*"
+pillow        = "*"          # map image rendering
+customtkinter = "*"          # map GUI
+
+# =============================================================================
+# ROBOT ENVIRONMENT — Raspberry Pi only
+# Full MPC stack + servo driver.  Activate with:
+#
+#   pixi install -e robot
+#   pixi run -e robot start         ← full MPC balancing mode
+#   pixi run -e robot drive         ← non-balancing WASD mode
+# =============================================================================
+
+[feature.robot.dependencies]
+python    = "3.9.*"
+compilers = "*"
+
+[feature.robot.pypi-dependencies]
+mujoco            = "==3.3.5"
+proxsuite         = "==0.7.2"
+qpmpc             = "==3.1.0"
+qpsolvers         = "==4.8.1"
+cmeel             = "==0.57.3"
+feetech-servo-sdk = ">=1.0.0,<2"
+
+# pin numpy + scipy for MPC compat
+numpy  = "==2.0.2"
+scipy  = "==1.13.1"
+
+[feature.robot.target.linux-aarch64.dependencies]
+# Pi-only native packages can go here if needed
+
+# =============================================================================
+# ROS ENVIRONMENT — Raspberry Pi (or x86 dev box)
+# Replaces the hand-rolled balancer.slam_map / balancer.navigate stack with
+# slam_toolbox + bridge nodes. Keeps hardware_main_no_imu.py untouched: the
+# ROS layer talks to it via the existing UDP 5100 / 5101 ports.
+#
+# Setup (one time, ~2-4 GB download):
+#   pixi install -e ros
+#
+# Run (two terminals on the Pi):
+#   # Terminal 1 — robot driver (your existing code, unchanged):
+#   pixi run -e robot drive
+#
+#   # Terminal 2 — full ROS SLAM stack (lidar + odom bridge + slam_toolbox):
+#   pixi run -e ros slam
+#
+# Save the finished map:
+#   pixi run -e ros save_map ros_slam/maps/livingroom
+#
+# Visualize from any machine on the LAN:
+#   pixi run -e ros rviz
+# =============================================================================
+
+[feature.ros]
+channels = ["https://prefix.dev/robostack-staging", "conda-forge"]
+# RoboStack only ships ROS 2 Humble for linux-aarch64 and linux-64.
+# Windows users should run RViz over network from a Linux box.
+platforms = ["linux-aarch64", "linux-64"]
+
+[feature.ros.dependencies]
+python                      = "3.11.*"
+ros-humble-desktop          = "*"   # rclpy, tf2, common msgs, rviz2
+ros-humble-slam-toolbox     = "*"   # online async + sync 2D SLAM
+ros-humble-nav2-map-server  = "*"   # map_saver_cli to dump finished maps
+numpy                       = "*"
+pyserial                    = "*"
+ros-humble-foxglove-bridge = ">=0.8.5,<0.9"
+
+[feature.ros.tasks]
+slam     = { cmd = "ros2 launch ros_slam/launch/tasx_slam.launch.py", description = "Full SLAM stack: ydlidar + odom bridge + cmd_vel bridge + slam_toolbox + RViz" }
+lidar    = { cmd = "python ros_slam/nodes/ydlidar_node.py",     description = "YDLIDAR X2 → /scan publisher only" }
+odom     = { cmd = "python ros_slam/nodes/odom_bridge_node.py", description = "UDP 5100 (vel/turn from hardware_main_no_imu.py) → /odom + TF" }
+cmd_vel  = { cmd = "python ros_slam/nodes/cmd_vel_bridge_node.py", description = "/cmd_vel (Twist) → UDP 5101 to hardware_main_no_imu.py" }
+rviz     = { cmd = "ros2 run rviz2 rviz2 -d ros_slam/config/tasx.rviz", description = "Open RViz with the saved TASX view" }
+save_map = { cmd = "ros2 run nav2_map_server map_saver_cli -f", description = "Append a path: pixi run -e ros save_map ros_slam/maps/livingroom" }
+
+[environments]
+default = []              # lightweight — laptop, friend's PC
+robot   = ["robot"]       # full balancer stack — Raspberry Pi
+ros     = ["ros"]         # ROS 2 Humble + slam_toolbox — Pi or x86 dev box

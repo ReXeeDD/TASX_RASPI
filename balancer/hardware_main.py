@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+#
+# TASX Hardware Main — MPC Balancer
+# ============================================================
+
+import json
+import math
+import socket
+import sys
+import termios
+import threading
+import time
+import tty
+import logging
+import numpy as np
+import serial
+
+from .servo_control    import FeetechDriver
+from balancer.controllers.mpc_balancer import MPCBalancer
+from balancer.utils.kinematics import calculate_pitch_offset, inverse_kinematics_2d
+
+ESP_PORT   = "/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.3:1.0-port0"
+SERVO_PORT = "/dev/serial/by-path/platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.2:1.0-port0"
+
+ESP_BAUD   = 921600
+SERVO_BAUD = 1000000
+DT         = 0.02
+
+FIXED_IMU_TARE_DEG    = -1.54   # Tare persisted in BNO086 flash (via calibration sketch)
+FIXED_IMU_TARE_RAD=np.deg2rad(FIXED_IMU_TARE_DEG)
+MECHANICAL_PITCH_OFFSET_RAD = 0.0
+
+PORT_POSE_OUT = 5100
+PORT_NAV_IN   = 5101
+NAV_TIMEOUT   = 0.5
+
+logging.basicConfig(level=logging.INFO)
+
+shared_state = {
+    "target_vel":           0.0,
+    "turn_rpm":             0.0,
+    "target_height":        0.52,
+    "running":              True,
+    "imu_tare":             0.0,
+    "initial_pitch_offset": 0.0,
+    "nav_vel":              0.0,
+    "nav_turn":             0.0,
+    "nav_cmd_last_t":       0.0,
+}
+
+class HardwareInterface:
+    def __init__(self):
+        self.esp        = None
+        self.pitch      = 0.0
+        self.gyro_y     = 0.0
+        self.yaw        = 0.0
+        self.imu_active = False
+        self.imu_last_update  = 0.0
+        self.encoder_pos_m    = 0.0
+        self.encoder_vel_mps  = 0.0
+        self._enc_cnt_L       = 0
+        self._enc_cnt_R       = 0
+        self._enc_rpm_L       = 0.0
+        self._enc_rpm_R       = 0.0
+        self.pos_current = 0.0
+        self.v_current   = 0.0
+        self.home_positions = {1: 2175, 2: 2175, 3: 2007, 4: 2007}
+        self.servo_ids      = list(self.home_positions.keys())
+        self.last_sent_pos  = {1: None, 2: None, 3: None, 4: None}
+
+
+        try:
+            self.esp = serial.Serial(ESP_PORT, ESP_BAUD, timeout=0.05)
+
+            # ── Aggressively flush stale serial data ──────────────────
+            print("🔄 Flushing stale serial buffer…")
+            flush_end = time.time() + 1.5
+            flushed = 0
+            while time.time() < flush_end:
+                waiting = self.esp.in_waiting
+                if waiting:
+                    self.esp.read(waiting)
+                    flushed += waiting
+                else:
+                    time.sleep(0.01)
+            self.esp.reset_input_buffer()
+            if flushed:
+                print(f"  Discarded {flushed} stale bytes")
+
+            # ── Reset BNO086 IMU via ESP32 command ────────────────────
+            print("🔄 Sending IMU reset command to ESP32…")
+            self.esp.write(b"RST_IMU\n")
+            self.esp.flush()
+            imu_reset_ok = False
+            reset_deadline = time.time() + 5.0
+            while time.time() < reset_deadline:
+                if self.esp.in_waiting:
+                    line = self.esp.readline().decode("ascii", errors="ignore").strip()
+                    if line.startswith("S,") or line.startswith("E,"):
+                        print(f"  ESP32: {line}")
+                    if "IMU_RESET_OK" in line or "BNO086_READY" in line:
+                        imu_reset_ok = True
+                        break
+                    if "IMU_RESET_FAILED" in line:
+                        print("  ⚠️  IMU reset failed — will try with existing data")
+                        break
+                else:
+                    time.sleep(0.01)
+            if not imu_reset_ok:
+                print("  ⚠️  No IMU reset confirmation (ESP may need reflash)")
+
+            # ── Final flush + show live data ──────────────────────────
+            self.esp.reset_input_buffer()
+            time.sleep(0.3)
+            drain_end = time.time() + 0.5
+            seen = 0
+            while time.time() < drain_end:
+                if self.esp.in_waiting:
+                    line = self.esp.readline().decode("ascii", errors="ignore").strip()
+                    if line.startswith(("S,", "E,", "I,")) and seen < 3:
+                        print(f"  ESP32 live: {line}")
+                        seen += 1
+                else:
+                    time.sleep(0.01)
+            self.esp.reset_input_buffer()
+            print("✅ ESP32 Connected (IMU + Wheels)")
+        except Exception as e:
+            print(f"❌ ESP32 Missing: {e}")
+
+        self.servos = FeetechDriver(SERVO_PORT, SERVO_BAUD)
+        if self.servos.ser:
+            time.sleep(0.5)
+            self.smooth_home()
+
+    HOMING_DURATION_S = 3.0        # seconds to ramp from current → home
+    HOMING_STEP_DT    = 0.02       # control tick for the ramp
+
+    def smooth_home(self):
+        """Read current servo positions and slowly interpolate to 0.52 m home."""
+        print("🏠 Reading current servo positions…")
+
+        # --- enable torque first so servos hold while we read ---
+        for s_id in self.servo_ids:
+            self.servos.set_torque(s_id, True)
+            time.sleep(0.005)
+
+        # --- compute the desired home tick positions ---
+        self.update_leg_height(0.52)          # populates self.last_sent_pos
+        goal_positions = dict(self.last_sent_pos)   # {1: val, 2: …}
+
+        # --- read where the servos actually are right now ---
+        current_positions = {}
+        for s_id in self.servo_ids:
+            status = self.servos.read_status(s_id)
+            if status and "pos" in status:
+                current_positions[s_id] = status["pos"]
+                print(f"  Servo {s_id}: current={status['pos']}  → goal={goal_positions[s_id]}")
+            else:
+                # can't read → assume already at goal (safe fallback)
+                current_positions[s_id] = goal_positions[s_id]
+                print(f"  Servo {s_id}: read FAILED → assuming at goal {goal_positions[s_id]}")
+            time.sleep(0.01)
+
+        # --- linear ramp from current to goal ---
+        steps = max(int(self.HOMING_DURATION_S / self.HOMING_STEP_DT), 1)
+        print(f"🐢 Slowly homing over {self.HOMING_DURATION_S:.1f}s  ({steps} steps)…")
+        for i in range(1, steps + 1):
+            alpha = i / steps          # 0 → 1
+            for s_id in self.servo_ids:
+                pos = int(current_positions[s_id]
+                          + alpha * (goal_positions[s_id] - current_positions[s_id]))
+                self.servos.set_position(s_id, pos)
+            time.sleep(self.HOMING_STEP_DT)
+
+        # final snap to exact goal (in case of rounding drift)
+        for s_id in self.servo_ids:
+            self.servos.set_position(s_id, goal_positions[s_id])
+            self.last_sent_pos[s_id] = goal_positions[s_id]
+        print("✅ Homing complete — servos at 0.52 m")
+
+    def update_leg_height(self, target_height):
+        q_hip, q_knee = inverse_kinematics_2d(
+            height=target_height, l1=0.25, l2=0.27, reverse_crouch=True
+        )
+        TICKS_PER_RAD = 651.898
+        hip_ticks  = int(q_hip  * TICKS_PER_RAD)
+        knee_ticks = int(q_knee * TICKS_PER_RAD)
+        targets = {
+            1: self.home_positions[1] + hip_ticks,
+            2: self.home_positions[2] + hip_ticks,
+            3: self.home_positions[3] + knee_ticks,
+            4: self.home_positions[4] + knee_ticks,
+        }
+        if self.servos.ser:
+            for s_id, pos in targets.items():
+                if pos != self.last_sent_pos[s_id]:
+                    self.servos.set_position(s_id, pos)
+                    self.last_sent_pos[s_id] = pos
+                    time.sleep(0.001)
+
+    COUNTS_PER_REV    = 560.0
+    WHEEL_RADIUS      = 0.075
+    WHEEL_CIRCUMFERENCE = 2 * np.pi * 0.075
+
+    def read_imu_loop(self):
+        buf = ""
+        while shared_state["running"]:
+            try:
+                if self.esp and self.esp.in_waiting:
+                    chunk = self.esp.read(self.esp.in_waiting).decode("ascii", errors="ignore")
+                    buf  += chunk
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        line = line.strip()
+                        if line.startswith("I,"):
+                            parts = line.split(",")
+                            if len(parts) == 4:
+                                self.pitch      = float(parts[1])
+                                self.gyro_y     = float(parts[2])
+                                self.yaw        = float(parts[3])
+                                self.imu_last_update = time.time()
+                                if not self.imu_active:
+                                    self.imu_active = True
+                                    print("✅ IMU data streaming from BNO086")
+                        elif line.startswith("O,"):
+                            parts = line.split(",")
+                            if len(parts) == 5:
+                                cntL = int(parts[1]);  cntR = int(parts[2])
+                                rpmL = float(parts[3]); rpmR = float(parts[4])
+                                self._enc_cnt_L = cntL;  self._enc_cnt_R = cntR
+                                self._enc_rpm_L = rpmL;  self._enc_rpm_R = rpmR
+                                dist_L = (cntL / self.COUNTS_PER_REV) * self.WHEEL_CIRCUMFERENCE
+                                dist_R = (cntR / self.COUNTS_PER_REV) * self.WHEEL_CIRCUMFERENCE
+                                self.encoder_pos_m   = (dist_L - dist_R) / 2.0
+                                vel_L = (rpmL / 60.0) * self.WHEEL_CIRCUMFERENCE
+                                vel_R = (rpmR / 60.0) * self.WHEEL_CIRCUMFERENCE
+                                self.encoder_vel_mps = (vel_L - vel_R) / 2.0
+                        elif line.startswith("E,"):
+                            print(f"⚠️  ESP32 Error: {line[2:]}")
+                        elif line.startswith("S,"):
+                            print(f"ℹ️  ESP32: {line[2:]}")
+                    if len(buf) > 256:
+                        buf = buf[-128:]
+                else:
+                    time.sleep(0.0005)
+            except ValueError:
+                pass
+            except Exception as e:
+                if shared_state["running"]:
+                    logging.debug(f"IMU read error: {e}")
+                time.sleep(0.005)
+
+    def send_wheel_cmd(self, velocity, turn_rpm=0.0):
+        self.v_current    = velocity
+        self.pos_current += velocity * DT
+        if self.esp:
+            base_rpm = (velocity / self.WHEEL_RADIUS) * (60 / (2 * np.pi))
+            rpm_l    = base_rpm - turn_rpm
+            rpm_r    = -base_rpm - turn_rpm
+            try:
+                self.esp.write(f"{rpm_l:.1f},{rpm_r:.1f}\n".encode())
+                return base_rpm
+            except:
+                pass
+        return 0.0
+
+    def soft_stop_wheels(self):
+        if self.v_current == 0:
+            return
+        print(f"\n[SAFETY] Ramping down from v={self.v_current:.2f}…")
+        start_vel = self.v_current
+        for i in range(16):
+            self.send_wheel_cmd(start_vel * (1 - i / 15), 0.0)
+            time.sleep(0.02)
+        print("[SAFETY] Wheels stopped.")
+
+    def close_all(self):
+        print("\n[CLEANUP] Closing hardware ports…")
+        self.soft_stop_wheels()
+        if self.esp:
+            self.esp.flush(); self.esp.close()
+            print("  - ESP32 disconnected")
+            time.sleep(0.1)
+        if self.servos.ser:
+            self.servos.ser.close()
+            print("  - Servos disconnected")
+
+
+def pose_broadcast_loop(robot: HardwareInterface):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    while shared_state["running"]:
+        turn = shared_state["nav_turn"] if shared_state["nav_cmd_last_t"] > 0 and (time.time() - shared_state["nav_cmd_last_t"] < NAV_TIMEOUT) else shared_state["turn_rpm"]
+        
+        msg = json.dumps({
+            "yaw":     robot.yaw,
+            "vel":     robot.encoder_vel_mps,
+            "turn":    turn,
+            "dt":      DT
+        }).encode()
+        try:
+            sock.sendto(msg, ("127.0.0.1", PORT_POSE_OUT))
+        except Exception:
+            pass
+        time.sleep(DT)
+    sock.close()
+
+def nav_command_listen_loop():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("0.0.0.0", PORT_NAV_IN))
+    sock.settimeout(0.5)
+    print(f"[IPC] Listening for ROS cmd_vel on UDP {PORT_NAV_IN}")
+    while shared_state["running"]:
+        try:
+            data, _ = sock.recvfrom(256)
+            msg = json.loads(data.decode())
+            shared_state["nav_vel"]        = float(msg.get("vel",  0.0))
+            shared_state["nav_turn"]       = float(msg.get("turn", 0.0))
+            shared_state["nav_cmd_last_t"] = time.time()
+        except socket.timeout:
+            pass
+        except Exception:
+            pass
+    sock.close()
+
+IMU_STALE_TIMEOUT = 0.15
+
+def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
+    counter              = 0
+    imu_stale_warned     = False
+    smoothed_height      = shared_state["target_height"]
+    MAX_H_STEP           = 0.05 * DT       # max metres per control tick
+
+    print("\nControl thread started.")
+
+    while shared_state["running"]:
+        t0          = time.time()
+        target_vel  = shared_state["target_vel"]
+        turn_rpm    = shared_state["turn_rpm"]
+
+        imu_age   = time.time() - robot.imu_last_update if robot.imu_last_update > 0 else 999.0
+        imu_stale = imu_age > IMU_STALE_TIMEOUT
+
+        if imu_stale and not imu_stale_warned:
+            print(f"\n⚠️  [IMU STALE] {imu_age:.2f}s — zeroing output for safety")
+            imu_stale_warned = True
+        elif not imu_stale and imu_stale_warned:
+            print("\n✅ [IMU RECOVERED]")
+            imu_stale_warned = False
+
+        if smoothed_height < shared_state["target_height"]:
+            smoothed_height = min(smoothed_height + MAX_H_STEP, shared_state["target_height"])
+        else:
+            smoothed_height = max(smoothed_height - MAX_H_STEP, shared_state["target_height"])
+
+        robot.update_leg_height(smoothed_height)
+        balancer.update_leg_length(smoothed_height)
+
+        current_pitch_offset    = calculate_pitch_offset(smoothed_height, 0.25, 0.27)
+        relative_pitch_offset   = current_pitch_offset - shared_state["initial_pitch_offset"]
+        corrected_pitch         = (robot.pitch - shared_state["imu_tare"]) \
+                                    + MECHANICAL_PITCH_OFFSET_RAD - relative_pitch_offset
+
+        if abs(corrected_pitch) > np.deg2rad(30):
+            print(f"\n[CRITICAL] Pitch {np.rad2deg(corrected_pitch):.1f}° exceeded limit!")
+            shared_state["running"] = False
+            break
+
+        obs = {
+            "floor_contact":    {"contact": True},
+            "base_orientation": {
+                "pitch":            corrected_pitch,
+                "angular_velocity": np.array([0.0, robot.gyro_y, 0.0]),
+            },
+            "wheel_odometry": {
+                "position": robot.encoder_pos_m,
+                "velocity": robot.encoder_vel_mps,
+            },
+        }
+
+        nav_age = time.time() - shared_state["nav_cmd_last_t"]
+        nav_active = nav_age < NAV_TIMEOUT and shared_state["nav_cmd_last_t"] > 0
+
+        if nav_active:
+            mpc_target_vel = shared_state["nav_vel"]
+            turn_rpm       = shared_state["nav_turn"]
+        else:
+            mpc_target_vel = target_vel
+            turn_rpm       = shared_state["turn_rpm"]
+
+        if imu_stale:
+            vel_cmd  = robot.v_current * 0.9
+            if abs(vel_cmd) < 0.01: vel_cmd = 0.0
+        else:
+            try:
+                vel_cmd = balancer.compute_ground_velocity(mpc_target_vel, obs, DT)
+            except Exception as e:
+                print(f"\n[MPC ERROR] {e}")
+                break
+
+        robot.send_wheel_cmd(vel_cmd, turn_rpm)
+
+        if counter % 10 == 0:
+            imu_tag  = "✅" if (robot.imu_active and not imu_stale) else "⏳"
+            src_tag  = "ROS" if nav_active else "KBD"
+            print(f"{imu_tag} {src_tag} | PITCH: {np.rad2deg(corrected_pitch):^6.1f}° | "
+                    f"VEL: {vel_cmd:^5.2f} m/s | "
+                    f"ENC: {robot.encoder_vel_mps:+.2f} m/s | "
+                    f"TURN: {turn_rpm:^5.1f} | H: {smoothed_height:.3f}m")
+
+        counter += 1
+        elapsed  = time.time() - t0
+        if elapsed < DT:
+            time.sleep(DT - elapsed)
+
+import select
+def getch_timeout(timeout=0.1):
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        r, _, _ = select.select([sys.stdin], [], [], timeout)
+        if r:
+            return sys.stdin.read(1)
+        return None
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+def main():
+    robot    = HardwareInterface()
+
+    t_imu = threading.Thread(target=robot.read_imu_loop, daemon=True)
+    t_imu.start()
+
+    print("⏳ Waiting for BNO086 IMU data…")
+    deadline = time.time() + 5.0
+    while not robot.imu_active and time.time() < deadline:
+        time.sleep(0.1)
+    if not robot.imu_active:
+        print("❌ FATAL: No IMU data after 5s. Check BNO086 wiring.")
+        robot.close_all()
+        sys.exit(1)
+
+    if FIXED_IMU_TARE_RAD is not None:
+        imu_tare = FIXED_IMU_TARE_RAD
+        print(f"📐 Fixed IMU tare: {np.rad2deg(imu_tare):.2f}°")
+    else:
+        print("⏳ Auto-tare (hold still for 2 s)…")
+        time.sleep(1.0)
+        samples  = []
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            if robot.pitch != 0.0:
+                samples.append(robot.pitch)
+            time.sleep(0.01)
+        if not samples:
+            print("❌ Auto-tare failed — set FIXED_IMU_TARE_RAD manually.")
+            robot.close_all(); sys.exit(1)
+        imu_tare = sum(samples) / len(samples)
+        print(f"✅ Auto-tare: {np.rad2deg(imu_tare):.2f}° ({len(samples)} samples)")
+
+    shared_state["imu_tare"] = imu_tare
+    startup_height = shared_state["target_height"]
+    shared_state["initial_pitch_offset"] = calculate_pitch_offset(
+        height=startup_height, l1=0.25, l2=0.27
+    )
+
+    print("Initializing MPC…")
+    balancer = MPCBalancer(leg_length=0.52, warm_start=True)
+    try:
+        dummy = {"floor_contact": {"contact": True},
+                 "base_orientation": {"pitch": 0.0, "angular_velocity": [0,0,0]},
+                 "wheel_odometry":   {"position": 0.0, "velocity": 0.0}}
+        balancer.compute_ground_velocity(0.0, dummy, DT)
+    except:
+        pass
+
+    robot.smooth_home()
+
+    t_pose = threading.Thread(target=pose_broadcast_loop, args=(robot,), daemon=True)
+    t_pose.start()
+
+    t_nav_listen = threading.Thread(target=nav_command_listen_loop, daemon=True)
+    t_nav_listen.start()
+
+    t_ctrl = threading.Thread(target=control_loop, args=(robot, balancer))
+    t_ctrl.start()
+
+    print("""
+    ================================================
+    TASX TERMINAL CONTROL (ROS SLAM COMPATIBLE)
+    ------------------------------------------------
+    [W]  Forward velocity +0.1    [S] Backward -0.1
+    [A]  Turn left +1 RPM         [D] Turn right -1
+    [V]  Raise height +0.01m      [C] Lower height
+    [X]  Emergency stop
+    [Q]  Quit & safe shutdown
+    ================================================
+    """)
+
+    last_key_t = time.time()
+    while shared_state["running"]:
+        try:
+            char = getch_timeout(0.1)
+
+            if char:
+                char = char.lower()
+                if char in ("q", "\x03"):
+                    print("\nInitiating safe shutdown…")
+                    shared_state["running"] = False
+                    break
+                elif char == "w":
+                    shared_state["target_vel"] = 1.5
+                    last_key_t = time.time()
+                elif char == "s":
+                    shared_state["target_vel"] = -1.5
+                    last_key_t = time.time()
+                elif char == "a":
+                    shared_state["turn_rpm"]   = 15.0
+                    last_key_t = time.time()
+                elif char == "d":
+                    shared_state["turn_rpm"]   = -15.0
+                    last_key_t = time.time()
+                elif char == "v":
+                    shared_state["target_height"] = min(0.52, shared_state["target_height"] + 0.01)
+                elif char == "c":
+                    shared_state["target_height"] = max(0.25, shared_state["target_height"] - 0.01)
+                elif char == "x":
+                    shared_state["target_vel"] = 0.0
+                    shared_state["turn_rpm"]   = 0.0
+                    shared_state["nav_vel"]        = 0.0
+                    shared_state["nav_turn"]       = 0.0
+                    shared_state["nav_cmd_last_t"] = 0.0
+                    print("\n[X] Emergency stop — nav control cancelled")
+
+            if time.time() - last_key_t > 0.2:
+                shared_state["target_vel"] = 0.0
+                shared_state["turn_rpm"]   = 0.0
+
+        except Exception as e:
+            print(f"Input error: {e}")
+            shared_state["running"] = False
+            break
+
+    t_ctrl.join()
+    robot.close_all()
+    print("TASX System Disarmed. Done.")
+
+if __name__ == "__main__":
+    main()

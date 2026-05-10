@@ -1,0 +1,32 @@
+# ── Python bytecode & caches ──
+__pycache__/
+*.pyc
+*.pyo
+
+# ── Lock files (massive, no semantic value) ──
+pixi.lock
+
+# ── Graphify outputs (don't graph the graph) ──
+graphify-out/
+
+# ── Agent / IDE config ──
+.agent/
+.gemini/
+.vscode/
+
+# ── Backup / old versions of hardware_main ──
+hardware_main_1.0_bkp.py
+hardware_main_2.0.py
+hardware_main_3.0.py
+hardware_main_bpk.py
+
+# ── Git housekeeping ──
+.git/
+.gitkeep
+LICENSE
+
+# ── ROS generated map data ──
+ros_slam/maps/
+
+# ── RViz config (UI layout, not architecture) ──
+*.rviz
