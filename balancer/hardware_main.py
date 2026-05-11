@@ -28,7 +28,7 @@ ESP_BAUD   = 921600
 SERVO_BAUD = 1000000
 DT         = 0.02
 
-FIXED_IMU_TARE_DEG    = 3.01  # Tare persisted in BNO086 flash (via calibration sketch)
+FIXED_IMU_TARE_DEG    =  1.65  # Tare persisted in BNO086 flash (via calibration sketch)
 FIXED_IMU_TARE_RAD=np.deg2rad(FIXED_IMU_TARE_DEG)
 MECHANICAL_PITCH_OFFSET_RAD = 0.0
 
