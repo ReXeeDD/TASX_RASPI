@@ -50,12 +50,10 @@ DYNAMIC_FLOOR   = 0.36   # first height where inverted-pendulum model is valid
 HOME_HEIGHT     = 0.52   # dynamics reference height (MPC model, pitch offset anchor)
 OPERATING_HEIGHT = 0.50  # actual max height the robot rises to on startup
 
-# ─── Static-mode torso tilt compensation ───────────────────────────────────────
-# When the robot descends below STATIC_CEILING onto casters, the forward
-# pitch offset (designed for MPC balancing) tilts the torso forward and can
-# topple the robot.  We progressively tilt the torso BACKWARD via a hip
-# servo offset as height drops from STATIC_CEILING → REST_HEIGHT.
-STATIC_TORSO_TILT_RAD = 0.06   # ~3.4° max backward tilt at REST_HEIGHT (tune this)
+# Physical torso tilt-back in static mode (on casters).  At REST_HEIGHT the
+# hip servos get this many degrees of extra backward tilt to stop the torso
+# from falling forward.  Ramps linearly to 0 at DYNAMIC_FLOOR.
+STATIC_TILTBACK_DEG = -40.0  # degrees — tune this if robot still tips forward/back
 
 # Linear rise/fall rate when not crossing the static↔dynamic boundary.
 HEIGHT_RAMP_RATE = 0.05  # m / s
@@ -232,6 +230,11 @@ class HardwareInterface:
         q_hip, q_knee = inverse_kinematics_2d(
             height=target_home_height, l1=0.25, l2=0.27, reverse_crouch=True
         )
+        # Apply the same tilt-back offset used by the control loop at rest
+        if target_home_height < DYNAMIC_FLOOR:
+            t = (target_home_height - REST_HEIGHT) / (DYNAMIC_FLOOR - REST_HEIGHT)
+            t = max(0.0, min(1.0, t))
+            q_hip += np.deg2rad(STATIC_TILTBACK_DEG) * (1.0 - t)
         TICKS_PER_RAD = 651.898
         hip_ticks  = int(q_hip  * TICKS_PER_RAD)
         knee_ticks = int(q_knee * TICKS_PER_RAD)
@@ -287,20 +290,13 @@ class HardwareInterface:
     _resend_counter = 0
     RESEND_EVERY_N  = 25   # re-send every 25th call (~0.5s) to fix dropped packets
 
-    def update_leg_height(self, target_height, torso_tilt_rad=0.0):
-        """Calculates IK and sends joint angles to Feetech servos.
-
-        Args:
-            target_height: desired hip height above ground [m].
-            torso_tilt_rad: extra hip offset to tilt the torso [rad].
-                Positive = backward tilt (used in static mode to prevent
-                the robot falling forward on casters).
-        """
+    def update_leg_height(self, target_height, hip_offset_rad=0.0):
         q_hip, q_knee = inverse_kinematics_2d(
             height=target_height, l1=0.25, l2=0.27, reverse_crouch=True
         )
+        q_hip += hip_offset_rad              # optional torso tilt offset
         TICKS_PER_RAD = 651.898
-        hip_ticks  = int((q_hip + torso_tilt_rad) * TICKS_PER_RAD)
+        hip_ticks  = int(q_hip  * TICKS_PER_RAD)
         knee_ticks = int(q_knee * TICKS_PER_RAD)
         targets = {
             1: self.home_positions[1] + hip_ticks,
@@ -479,6 +475,16 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
     DRIFT_I_GAIN         = 0.1           # 10x faster — fixes drift in ~2s
     DRIFT_COMP_CLAMP     = 0.06            # ~3.438° max integrator swing (radians)
 
+    # ─── Boosted tare correction for stand-up transition ───────────────────
+    # The static→dynamic hand-off (0.30→0.35 m) dumps caster weight onto the
+    # wheels suddenly, causing a large backward drift before the normal
+    # integrator can catch up.  We temporarily boost gain and clamp width
+    # during this window — ONLY when rising.  Once past 0.35 m the normal
+    # values take over seamlessly.
+    BOOST_CEILING         = 0.35           # boosted correction active below this height
+    BOOST_I_GAIN          = 0.5            # 5× normal — kills transient in ~0.4 s
+    BOOST_COMP_CLAMP      = 0.15           # ~8.6° — wider swing to absorb the lurch
+    rising_through_boost  = False          # set True on CROSS_UP, cleared at 0.35 m or descent
 
     # Stage 2: Permanent tare adjustment — when the integrator consistently
     # holds a correction for TARE_ABSORB_TIME seconds, we know the drift is
@@ -559,7 +565,8 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
                 phase = "STATIC_FALL"
             elif settle_timer >= BOUNDARY_SETTLE_S:
                 phase = "CROSS_UP"
-                print(f"⚡ [TRANSITION] Engaging MPC — crossing "
+                rising_through_boost = True
+                print(f"⚡ [TRANSITION] Engaging MPC (boost ON) — crossing "
                       f"{STATIC_CEILING:.2f} → {DYNAMIC_FLOOR:.2f}")
 
         elif phase == "CROSS_UP":
@@ -573,6 +580,9 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
 
         elif phase == "DYNAMIC":
             # Normal inverted-pendulum operation. Smooth toward target.
+            if rising_through_boost and smoothed_height >= BOOST_CEILING:
+                rising_through_boost = False
+                print(f"✅ [TRANSITION] Past {BOOST_CEILING:.2f} m — boost OFF")
             if going_up:
                 smoothed_height = min(smoothed_height + MAX_H_STEP, target_h)
             elif going_down:
@@ -591,6 +601,7 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
             # Pin at DYNAMIC_FLOOR. MPC still in command of the wheels; we're
             # letting the robot stabilise at the lowest valid balancing height
             # before handing weight over to the casters.
+            rising_through_boost = False    # descending — no boost needed
             smoothed_height = DYNAMIC_FLOOR
             settle_timer += DT
             if going_up and target_h > DYNAMIC_FLOOR:
@@ -631,17 +642,20 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
         shared_state["mpc_engaged"]      = mpc_engaged
         shared_state["transition_phase"] = phase
 
-        # ─── Static-mode torso tilt ────────────────────────────────────────
-        # Below STATIC_CEILING the forward pitch offset would topple the
-        # robot on its casters.  Progressively tilt the torso backward as
-        # height drops from STATIC_CEILING → REST_HEIGHT.
-        if smoothed_height < STATIC_CEILING:
-            tilt_frac = (STATIC_CEILING - smoothed_height) / (STATIC_CEILING - REST_HEIGHT)
-            static_tilt = tilt_frac * STATIC_TORSO_TILT_RAD
+        # ─── Static-mode torso tilt-back ───────────────────────────────────
+        # Below DYNAMIC_FLOOR the robot sits on caster wheels.  The IK hip
+        # angle tilts the torso forward, which topples the robot.  We add a
+        # physical backward hip offset: full at REST_HEIGHT, zero at
+        # DYNAMIC_FLOOR (0.36m).
+        # This gives ~10% tilt at 0.35m, ~55% at 0.30m, and 100% at 0.25m.
+        if smoothed_height < DYNAMIC_FLOOR:
+            t = (smoothed_height - REST_HEIGHT) / (DYNAMIC_FLOOR - REST_HEIGHT)
+            t = max(0.0, min(1.0, t))
+            static_hip_offset = np.deg2rad(STATIC_TILTBACK_DEG) * (1.0 - t)
         else:
-            static_tilt = 0.0
+            static_hip_offset = 0.0
 
-        robot.update_leg_height(smoothed_height, torso_tilt_rad=static_tilt)
+        robot.update_leg_height(smoothed_height, hip_offset_rad=static_hip_offset)
         balancer.update_leg_length(smoothed_height)
 
         current_pitch_offset    = calculate_pitch_offset(smoothed_height, 0.25, 0.27)
@@ -656,10 +670,13 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
             # If robot drifts backward (negative vel), integrator goes positive (lean forward).
             # If robot drifts forward (positive vel), integrator goes negative (lean backward).
             vel_error = robot.encoder_vel_mps - target_vel
+            # Select boosted or normal gains depending on transition state
+            eff_i_gain = BOOST_I_GAIN  if rising_through_boost else DRIFT_I_GAIN
+            eff_clamp  = BOOST_COMP_CLAMP if rising_through_boost else DRIFT_COMP_CLAMP
             if abs(target_vel) < 0.1:
-                drift_comp_pitch -= vel_error * DT * DRIFT_I_GAIN
-                drift_comp_pitch = max(-DRIFT_COMP_CLAMP,
-                                       min(DRIFT_COMP_CLAMP, drift_comp_pitch))
+                drift_comp_pitch -= vel_error * DT * eff_i_gain
+                drift_comp_pitch = max(-eff_clamp,
+                                       min(eff_clamp, drift_comp_pitch))
 
             # ---- STAGE 2: Permanent Tare Absorption ----
             # When the integrator consistently holds a significant correction,
@@ -724,7 +741,7 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
         corrected_pitch  = pitch_filt
         gyro_y_for_mpc   = gyro_filt
 
-        if abs(corrected_pitch) > np.deg2rad(30):
+        if smoothed_height >= 0.32 and abs(corrected_pitch) > np.deg2rad(30):
             print(f"\n[CRITICAL] Pitch {np.rad2deg(corrected_pitch):.1f}° exceeded limit!")
             shared_state["running"] = False
             break
