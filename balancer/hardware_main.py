@@ -47,7 +47,8 @@ NAV_TIMEOUT   = 0.5
 REST_HEIGHT     = 0.25   # body crouched, sitting on caster wheels
 STATIC_CEILING  = 0.30   # last height where casters still carry weight
 DYNAMIC_FLOOR   = 0.31   # first height where inverted-pendulum model is valid
-HOME_HEIGHT     = 0.52   # nominal upright operating height
+HOME_HEIGHT     = 0.52   # dynamics reference height (MPC model, pitch offset anchor)
+OPERATING_HEIGHT = 0.50  # actual max height the robot rises to on startup
 
 # Linear rise/fall rate when not crossing the static↔dynamic boundary.
 HEIGHT_RAMP_RATE = 0.05  # m / s
@@ -870,8 +871,8 @@ def main():
     #   • dwell BOUNDARY_SETTLE_S so MPC fully warm-starts on real IMU
     #   • cross to DYNAMIC_FLOOR (0.31), MPC takes the wheels
     #   • continue rising to HOME_HEIGHT (0.52)
-    print(f"\n🚀 Waking up — rising from {REST_HEIGHT:.2f} → {HOME_HEIGHT:.2f} m")
-    shared_state["target_height"] = HOME_HEIGHT
+    print(f"\n🚀 Waking up — rising from {REST_HEIGHT:.2f} → {OPERATING_HEIGHT:.2f} m")
+    shared_state["target_height"] = OPERATING_HEIGHT
 
     print("""
     ================================================
@@ -932,7 +933,7 @@ def main():
                     shared_state["turn_rpm"]   = -15.0
                     last_key_t = time.time()
                 elif char == "v":
-                    shared_state["target_height"] = min(HOME_HEIGHT, shared_state["target_height"] + 0.01)
+                    shared_state["target_height"] = min(OPERATING_HEIGHT, shared_state["target_height"] + 0.01)
                 elif char == "c":
                     shared_state["target_height"] = max(REST_HEIGHT, shared_state["target_height"] - 0.01)
                 elif char == "x":
