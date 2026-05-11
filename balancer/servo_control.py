@@ -78,4 +78,3 @@ class FeetechDriver:
         except Exception:
             pass
         return None
-

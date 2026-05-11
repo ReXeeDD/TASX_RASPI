@@ -36,12 +36,36 @@ PORT_POSE_OUT = 5100
 PORT_NAV_IN   = 5101
 NAV_TIMEOUT   = 0.5
 
+# ─── HYBRID STATIC↔DYNAMIC BALANCE THRESHOLDS ─────────────────────────────────
+# The robot is bimodal:
+#   • height ≤ STATIC_CEILING  → statically stable on caster wheels (MPC off the wheels)
+#   • height ≥ DYNAMIC_FLOOR   → inverted-pendulum dynamics, MPC commanding wheels
+# Below DYNAMIC_FLOOR the WIP model is invalid, so we must NOT feed MPC output
+# to the wheels there. But we DO keep MPC computing every tick (warm-start) so
+# its QP workspace, previous-solution cache, and `commanded_velocity` integrator
+# are all current the moment we cross into the dynamic regime.
+REST_HEIGHT     = 0.25   # body crouched, sitting on caster wheels
+STATIC_CEILING  = 0.30   # last height where casters still carry weight
+DYNAMIC_FLOOR   = 0.31   # first height where inverted-pendulum model is valid
+HOME_HEIGHT     = 0.52   # nominal upright operating height
+
+# Linear rise/fall rate when not crossing the static↔dynamic boundary.
+HEIGHT_RAMP_RATE = 0.05  # m / s
+
+# How long we dwell on each side of the boundary before crossing. Lets the
+# IMU low-pass filters and the MPC warm-start fully converge with the new
+# dynamics before we hand off authority.
+BOUNDARY_SETTLE_S = 1.0
+
 logging.basicConfig(level=logging.INFO)
 
 shared_state = {
     "target_vel":           0.0,
     "turn_rpm":             0.0,
-    "target_height":        0.52,
+    "target_height":        REST_HEIGHT,   # start asleep; main() raises it
+    "current_height":       REST_HEIGHT,   # control_loop publishes this back
+    "mpc_engaged":          False,         # True once dynamic regime is active
+    "transition_phase":     "REST",        # REST/STATIC_RISE/SETTLE_UP/CROSS_UP/DYNAMIC/SETTLE_DOWN/CROSS_DOWN/STATIC_FALL
     "running":              True,
     "imu_tare":             0.0,
     "initial_pitch_offset": 0.0,
@@ -137,8 +161,12 @@ class HardwareInterface:
     HOMING_DURATION_S = 3.0        # seconds to ramp from current → home
     HOMING_STEP_DT    = 0.02       # control tick for the ramp
 
-    def smooth_home(self):
-        """Read current servo positions and slowly interpolate to 0.52 m home.
+    def smooth_home(self, target_home_height: float = REST_HEIGHT):
+        """Read current servo positions and slowly interpolate to ``target_home_height``.
+
+        Default is REST_HEIGHT (0.25 m): the robot wakes crouched on its caster
+        wheels, statically stable, and only later rises through the transition
+        zone into inverted-pendulum mode under MPC.
 
         Two important details that used to cause violent startup behaviour:
 
@@ -153,7 +181,7 @@ class HardwareInterface:
            already matches measured pos), so it engages silently.
 
         Only after that do we run the slow linear ramp to the home stance.
-        Also note: we must NOT call self.update_leg_height(0.52) here — that
+        Also note: we must NOT call self.update_leg_height(...) here — that
         function sends positions as a side-effect and would defeat the ramp.
         """
         print("🏠 Reading current servo positions (torque still OFF)…")
@@ -193,7 +221,6 @@ class HardwareInterface:
             time.sleep(0.005)
 
         # ── 4) Compute the final home-stance goal positions (NO send) ──
-        target_home_height = 0.52
         q_hip, q_knee = inverse_kinematics_2d(
             height=target_home_height, l1=0.25, l2=0.27, reverse_crouch=True
         )
@@ -242,7 +269,7 @@ class HardwareInterface:
                 time.sleep(0.01)
 
             if all_ok:
-                print(f"✅ Homing complete — servos verified at 0.52 m")
+                print(f"✅ Homing complete — servos verified at {target_home_height:.2f} m")
                 break
             else:
                 print(f"  🔄 Retrying homing (attempt {attempt+2}/{MAX_RETRIES+1})…")
@@ -405,9 +432,30 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
     counter              = 0
     imu_stale_warned     = False
     smoothed_height      = shared_state["target_height"]
-    MAX_H_STEP           = 0.05 * DT       # max metres per control tick
+    MAX_H_STEP           = HEIGHT_RAMP_RATE * DT     # max metres per control tick
     smoothed_vel         = 0.0             # For smooth W/S acceleration
     VEL_ALPHA            = 0.1             # 10% new velocity per tick (smooth ramp)
+
+    # ─── Hybrid balance state machine ─────────────────────────────────────────
+    # Phases:
+    #   REST          — sitting at 0.25 m on casters, wheels stopped
+    #   STATIC_RISE   — rising 0.25 → 0.30, casters still load-bearing, MPC hibernating
+    #   SETTLE_UP     — held at 0.30 for BOUNDARY_SETTLE_S, MPC warming up on real IMU
+    #   CROSS_UP      — rapid hand-off 0.30 → 0.31, wheels engage at 0.31
+    #   DYNAMIC       — 0.31 → 0.52 (and operating), full MPC authority
+    #   SETTLE_DOWN   — held at 0.31 on the way down, prepares to disengage
+    #   CROSS_DOWN    — rapid 0.31 → 0.30, wheels released
+    #   STATIC_FALL   — 0.30 → 0.25, casters take weight back
+    #
+    # mpc_engaged tracks whether MPC output reaches the wheels. MPC itself
+    # runs every tick regardless — the QP is warm-started from real IMU /
+    # encoder data continuously, so when we cross into the dynamic regime
+    # the solver is already converged.
+    phase            = "REST" if smoothed_height < DYNAMIC_FLOOR else "DYNAMIC"
+    settle_timer     = 0.0
+    mpc_engaged      = (smoothed_height >= DYNAMIC_FLOOR)
+    shared_state["mpc_engaged"]      = mpc_engaged
+    shared_state["transition_phase"] = phase
     
     # ===================== TWO-STAGE AUTO-TARE SYSTEM ========================
     # Stage 1: Fast integrator — quickly finds the balance correction
@@ -459,10 +507,112 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
             print("\n✅ [IMU RECOVERED]")
             imu_stale_warned = False
 
-        if smoothed_height < shared_state["target_height"]:
-            smoothed_height = min(smoothed_height + MAX_H_STEP, shared_state["target_height"])
-        else:
-            smoothed_height = max(smoothed_height - MAX_H_STEP, shared_state["target_height"])
+        # ─── Height transition state machine ──────────────────────────────────
+        # Drives smoothed_height toward target_height while pausing at the
+        # static↔dynamic boundary so the IMU filters and MPC have time to
+        # converge before we switch authority over to / away from the wheels.
+        target_h = shared_state["target_height"]
+        going_up   = target_h > smoothed_height + 1e-4
+        going_down = target_h < smoothed_height - 1e-4
+
+        if phase == "REST":
+            if going_up:
+                phase = "STATIC_RISE"
+
+        elif phase == "STATIC_RISE":
+            # Rise on casters until we hit STATIC_CEILING (or the user target).
+            cap = min(target_h, STATIC_CEILING)
+            smoothed_height = min(smoothed_height + MAX_H_STEP, cap)
+            if going_down:
+                phase = "STATIC_FALL"
+            elif smoothed_height >= STATIC_CEILING - 1e-4 and target_h > STATIC_CEILING:
+                smoothed_height = STATIC_CEILING
+                settle_timer = 0.0
+                phase = "SETTLE_UP"
+                print(f"⏸️  [TRANSITION] At {STATIC_CEILING:.2f} m — settling "
+                      f"{BOUNDARY_SETTLE_S:.1f}s before engaging MPC…")
+            elif not going_up:
+                phase = "REST"
+
+        elif phase == "SETTLE_UP":
+            # Pin at STATIC_CEILING. MPC keeps warm-starting on real IMU data.
+            smoothed_height = STATIC_CEILING
+            settle_timer += DT
+            if going_down and target_h < STATIC_CEILING:
+                phase = "STATIC_FALL"
+            elif settle_timer >= BOUNDARY_SETTLE_S:
+                phase = "CROSS_UP"
+                print(f"⚡ [TRANSITION] Engaging MPC — crossing "
+                      f"{STATIC_CEILING:.2f} → {DYNAMIC_FLOOR:.2f}")
+
+        elif phase == "CROSS_UP":
+            # Fast crossing into the dynamic regime. The MPC's commanded
+            # velocity has been held at 0 throughout hibernation; we let it
+            # take over the wheels the instant smoothed_height ≥ DYNAMIC_FLOOR.
+            smoothed_height = min(smoothed_height + MAX_H_STEP, DYNAMIC_FLOOR)
+            if smoothed_height >= DYNAMIC_FLOOR - 1e-4:
+                smoothed_height = DYNAMIC_FLOOR
+                phase = "DYNAMIC"
+
+        elif phase == "DYNAMIC":
+            # Normal inverted-pendulum operation. Smooth toward target.
+            if going_up:
+                smoothed_height = min(smoothed_height + MAX_H_STEP, target_h)
+            elif going_down:
+                # Going down: stop at DYNAMIC_FLOOR if target is below it,
+                # then settle before crossing into static mode.
+                cap = max(target_h, DYNAMIC_FLOOR)
+                smoothed_height = max(smoothed_height - MAX_H_STEP, cap)
+                if smoothed_height <= DYNAMIC_FLOOR + 1e-4 and target_h < DYNAMIC_FLOOR:
+                    smoothed_height = DYNAMIC_FLOOR
+                    settle_timer = 0.0
+                    phase = "SETTLE_DOWN"
+                    print(f"⏸️  [TRANSITION] At {DYNAMIC_FLOOR:.2f} m — settling "
+                          f"{BOUNDARY_SETTLE_S:.1f}s before releasing wheels…")
+
+        elif phase == "SETTLE_DOWN":
+            # Pin at DYNAMIC_FLOOR. MPC still in command of the wheels; we're
+            # letting the robot stabilise at the lowest valid balancing height
+            # before handing weight over to the casters.
+            smoothed_height = DYNAMIC_FLOOR
+            settle_timer += DT
+            if going_up and target_h > DYNAMIC_FLOOR:
+                phase = "DYNAMIC"
+            elif settle_timer >= BOUNDARY_SETTLE_S:
+                phase = "CROSS_DOWN"
+                print(f"⚡ [TRANSITION] Releasing wheels — crossing "
+                      f"{DYNAMIC_FLOOR:.2f} → {STATIC_CEILING:.2f}")
+
+        elif phase == "CROSS_DOWN":
+            # Fast crossing back to static. Wheels disengage at STATIC_CEILING.
+            smoothed_height = max(smoothed_height - MAX_H_STEP, STATIC_CEILING)
+            if smoothed_height <= STATIC_CEILING + 1e-4:
+                smoothed_height = STATIC_CEILING
+                phase = "STATIC_FALL"
+
+        elif phase == "STATIC_FALL":
+            # Lower on casters down to REST_HEIGHT (or the user target).
+            floor = max(target_h, REST_HEIGHT)
+            smoothed_height = max(smoothed_height - MAX_H_STEP, floor)
+            if smoothed_height <= REST_HEIGHT + 1e-4 and target_h <= REST_HEIGHT + 1e-4:
+                phase = "REST"
+            elif going_up and target_h > STATIC_CEILING:
+                phase = "STATIC_RISE"
+
+        # MPC engagement follows the smoothed_height with hysteresis baked
+        # into the state machine — wheels are commanded only in the dynamic
+        # phases. Note the strict ≥ DYNAMIC_FLOOR test.
+        mpc_engaged = (smoothed_height >= DYNAMIC_FLOOR) and phase in (
+            "DYNAMIC", "SETTLE_DOWN", "CROSS_DOWN"
+        )
+        # CROSS_UP completes the instant smoothed_height reaches DYNAMIC_FLOOR,
+        # at which point the line above already enables MPC for the next tick
+        # via the DYNAMIC phase. Avoids a one-tick gap where wheels are silent
+        # at exactly the engagement height.
+
+        shared_state["current_height"]   = smoothed_height
+        shared_state["mpc_engaged"]      = mpc_engaged
+        shared_state["transition_phase"] = phase
 
         robot.update_leg_height(smoothed_height)
         balancer.update_leg_length(smoothed_height)
@@ -470,55 +620,68 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
         current_pitch_offset    = calculate_pitch_offset(smoothed_height, 0.25, 0.27)
         relative_pitch_offset   = current_pitch_offset - shared_state["initial_pitch_offset"]
         
-        # ---- STAGE 1: Fast Drift Integrator ----
-        # Watches encoder velocity error and builds a correction.
-        # If robot drifts backward (negative vel), integrator goes positive (lean forward).
-        # If robot drifts forward (positive vel), integrator goes negative (lean backward).
-        vel_error = robot.encoder_vel_mps - target_vel
-        if abs(target_vel) < 0.1:
-            drift_comp_pitch -= vel_error * DT * DRIFT_I_GAIN
-            drift_comp_pitch = max(-DRIFT_COMP_CLAMP,
-                                   min(DRIFT_COMP_CLAMP, drift_comp_pitch))
+        # ---- Drift compensation runs only in DYNAMIC mode ----
+        # In static / transition phases the casters carry the robot, so
+        # encoder-velocity error and position drift are meaningless signals.
+        if mpc_engaged:
+            # ---- STAGE 1: Fast Drift Integrator ----
+            # Watches encoder velocity error and builds a correction.
+            # If robot drifts backward (negative vel), integrator goes positive (lean forward).
+            # If robot drifts forward (positive vel), integrator goes negative (lean backward).
+            vel_error = robot.encoder_vel_mps - target_vel
+            if abs(target_vel) < 0.1:
+                drift_comp_pitch -= vel_error * DT * DRIFT_I_GAIN
+                drift_comp_pitch = max(-DRIFT_COMP_CLAMP,
+                                       min(DRIFT_COMP_CLAMP, drift_comp_pitch))
 
-        # ---- STAGE 2: Permanent Tare Absorption ----
-        # When the integrator consistently holds a significant correction,
-        # the drift is proven real. Absorb it permanently into imu_tare
-        # so the integrator resets and never winds up.
-        if abs(drift_comp_pitch) > TARE_ABSORB_THRESHOLD and abs(target_vel) < 0.1:
-            tare_absorb_timer += DT
-            if tare_absorb_timer >= TARE_ABSORB_TIME:
-                absorb_amount = drift_comp_pitch * TARE_ABSORB_FRACTION
-                shared_state["imu_tare"] += absorb_amount
-                drift_comp_pitch -= absorb_amount
+            # ---- STAGE 2: Permanent Tare Absorption ----
+            # When the integrator consistently holds a significant correction,
+            # the drift is proven real. Absorb it permanently into imu_tare
+            # so the integrator resets and never winds up.
+            if abs(drift_comp_pitch) > TARE_ABSORB_THRESHOLD and abs(target_vel) < 0.1:
+                tare_absorb_timer += DT
+                if tare_absorb_timer >= TARE_ABSORB_TIME:
+                    absorb_amount = drift_comp_pitch * TARE_ABSORB_FRACTION
+                    shared_state["imu_tare"] += absorb_amount
+                    drift_comp_pitch -= absorb_amount
+                    tare_absorb_timer = 0.0
+                    pos_ref = robot.encoder_pos_m   # reset position reference after tare shift
+                    print(f"🎯 [AUTO-TARE] Absorbed {np.rad2deg(absorb_amount):+.3f}° → "
+                          f"new tare = {np.rad2deg(shared_state['imu_tare']):.3f}°")
+            else:
                 tare_absorb_timer = 0.0
-                pos_ref = robot.encoder_pos_m   # reset position reference after tare shift
-                print(f"🎯 [AUTO-TARE] Absorbed {np.rad2deg(absorb_amount):+.3f}° → "
-                      f"new tare = {np.rad2deg(shared_state['imu_tare']):.3f}°")
-        else:
-            tare_absorb_timer = 0.0
 
-        # ---- STAGE 3: Position Drift Watchdog ----
-        # If the robot has rolled far in one direction while trying to stand still,
-        # it is obviously drifting. Immediately correct the tare.
-        if abs(target_vel) < 0.1:
-            if not pos_ref_set:
-                pos_ref = robot.encoder_pos_m
+            # ---- STAGE 3: Position Drift Watchdog ----
+            # If the robot has rolled far in one direction while trying to stand still,
+            # it is obviously drifting. Immediately correct the tare.
+            if abs(target_vel) < 0.1:
+                if not pos_ref_set:
+                    pos_ref = robot.encoder_pos_m
+                    pos_ref_set = True
+
+                pos_drift = robot.encoder_pos_m - pos_ref
+                if abs(pos_drift) > POS_DRIFT_LIMIT:
+                    # Robot rolled too far — correct tare in the direction that stops it
+                    # Positive pos_drift = rolled forward = tare needs to decrease (lean back)
+                    # Negative pos_drift = rolled backward = tare needs to increase (lean forward)
+                    correction = np.sign(pos_drift) * POS_DRIFT_CORRECTION
+                    shared_state["imu_tare"] += correction
+                    pos_ref = robot.encoder_pos_m   # reset reference
+                    print(f"⚡ [POS-WATCHDOG] Rolled {pos_drift:+.3f}m → "
+                          f"tare correction {np.rad2deg(correction):+.3f}° → "
+                          f"new tare = {np.rad2deg(shared_state['imu_tare']):.3f}°")
+            else:
+                pos_ref = robot.encoder_pos_m       # reset reference while moving
                 pos_ref_set = True
-            
-            pos_drift = robot.encoder_pos_m - pos_ref
-            if abs(pos_drift) > POS_DRIFT_LIMIT:
-                # Robot rolled too far — correct tare in the direction that stops it
-                # Positive pos_drift = rolled forward = tare needs to decrease (lean back)
-                # Negative pos_drift = rolled backward = tare needs to increase (lean forward)
-                correction = np.sign(pos_drift) * POS_DRIFT_CORRECTION
-                shared_state["imu_tare"] += correction
-                pos_ref = robot.encoder_pos_m   # reset reference
-                print(f"⚡ [POS-WATCHDOG] Rolled {pos_drift:+.3f}m → "
-                      f"tare correction {np.rad2deg(correction):+.3f}° → "
-                      f"new tare = {np.rad2deg(shared_state['imu_tare']):.3f}°")
         else:
-            pos_ref = robot.encoder_pos_m       # reset reference while moving
-            pos_ref_set = True
+            # Hibernation: decay the fast integrator gently so it doesn't snap
+            # a stored bias into the controller the moment we engage. Keep the
+            # position reference glued to current so the watchdog starts fresh
+            # the first DYNAMIC tick.
+            drift_comp_pitch *= 0.98
+            tare_absorb_timer = 0.0
+            pos_ref           = robot.encoder_pos_m
+            pos_ref_set       = True
 
         corrected_pitch_raw     = (robot.pitch - shared_state["imu_tare"]) \
                                     + MECHANICAL_PITCH_OFFSET_RAD - relative_pitch_offset \
@@ -561,25 +724,56 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
             mpc_target_vel = target_vel
             turn_rpm       = shared_state["turn_rpm"]
 
+        # ─── MPC: always solve, but only the dynamic regime forwards it to wheels ──
+        # While hibernating (casters supporting the robot) we still run the QP
+        # so its workspace, previous-solution cache, and pendulum model stay
+        # current with live IMU + encoder data. The solution is discarded;
+        # wheels get 0. The instant we enter DYNAMIC the solver is already
+        # warm and converged — no cold-start spike at the boundary.
+        mpc_solve_failed = False
         if imu_stale:
-            vel_cmd  = robot.v_current * 0.9
-            if abs(vel_cmd) < 0.01: vel_cmd = 0.0
+            mpc_vel_cmd = robot.v_current * 0.9
+            if abs(mpc_vel_cmd) < 0.01:
+                mpc_vel_cmd = 0.0
         else:
             try:
-                vel_cmd = balancer.compute_ground_velocity(mpc_target_vel, obs, DT)
+                # Zero the velocity target while hibernating so the MPC plans
+                # toward a stationary state (its integrator wouldn't act on the
+                # output anyway, but this keeps `commanded_velocity` near 0).
+                effective_target_vel = mpc_target_vel if mpc_engaged else 0.0
+                mpc_vel_cmd = balancer.compute_ground_velocity(
+                    effective_target_vel, obs, DT
+                )
             except Exception as e:
                 print(f"\n[MPC ERROR] {e}")
-                break
+                mpc_solve_failed = True
+                mpc_vel_cmd = 0.0
 
-        robot.send_wheel_cmd(vel_cmd, turn_rpm)
+        if mpc_engaged:
+            # If the QP truly blew up, bail — that's a real fault.
+            if mpc_solve_failed:
+                break
+            vel_cmd       = mpc_vel_cmd
+            wheel_turn    = turn_rpm
+        else:
+            # Hibernation: wheels stopped, no turning. Force the MPC's internal
+            # commanded_velocity back to zero each tick so its integrator can't
+            # silently drift away from what the wheels are actually doing.
+            balancer.commanded_velocity = 0.0
+            vel_cmd       = 0.0
+            wheel_turn    = 0.0
+
+        robot.send_wheel_cmd(vel_cmd, wheel_turn)
 
         if counter % 10 == 0:
             imu_tag  = "✅" if (robot.imu_active and not imu_stale) else "⏳"
             src_tag  = "ROS" if nav_active else "KBD"
-            print(f"{imu_tag} {src_tag} | PITCH: {np.rad2deg(corrected_pitch):^6.1f}° | "
+            mpc_tag  = "DYN" if mpc_engaged else "HIB"   # hibernating vs dynamic
+            print(f"{imu_tag} {src_tag} {mpc_tag}[{phase}] | "
+                    f"PITCH: {np.rad2deg(corrected_pitch):^6.1f}° | "
                     f"VEL: {vel_cmd:^5.2f} m/s | "
                     f"ENC: {robot.encoder_vel_mps:+.2f} m/s | "
-                    f"TURN: {turn_rpm:^5.1f} | H: {smoothed_height:.3f}m")
+                    f"TURN: {wheel_turn:^5.1f} | H: {smoothed_height:.3f}m")
 
         counter += 1
         elapsed  = time.time() - t0
@@ -633,14 +827,17 @@ def main():
         print(f"✅ Auto-tare: {np.rad2deg(imu_tare):.2f}° ({len(samples)} samples)")
 
     shared_state["imu_tare"] = imu_tare
-    startup_height = shared_state["target_height"]
+    # The pitch-offset reference is anchored at the upright operating height,
+    # so relative_pitch_offset compensates symmetrically as the robot crouches
+    # and rises. (Same convention as before; just stated explicitly now that
+    # target_height no longer starts at HOME_HEIGHT.)
     shared_state["initial_pitch_offset"] = calculate_pitch_offset(
-        height=startup_height, l1=0.25, l2=0.27
+        height=HOME_HEIGHT, l1=0.25, l2=0.27
     )
 
     print("Initializing MPC…")
     balancer = MPCBalancer(
-        leg_length=0.52,
+        leg_length=HOME_HEIGHT,
         warm_start=True,
         stage_input_cost_weight=0.2,    # was 0.1 — penalize twitchy velocity commands more
         stage_state_cost_weight=0.05,   # was 0.02 — care more about state-tracking error
@@ -653,7 +850,10 @@ def main():
     except:
         pass
 
-    robot.smooth_home()
+    # Wake up crouched on the caster wheels. Static balance, wheels stopped.
+    robot.smooth_home(target_home_height=REST_HEIGHT)
+    shared_state["target_height"]  = REST_HEIGHT
+    shared_state["current_height"] = REST_HEIGHT
 
     t_pose = threading.Thread(target=pose_broadcast_loop, args=(robot,), daemon=True)
     t_pose.start()
@@ -664,6 +864,15 @@ def main():
     t_ctrl = threading.Thread(target=control_loop, args=(robot, balancer))
     t_ctrl.start()
 
+    # ─── Wake-up: rise from REST_HEIGHT → HOME_HEIGHT ─────────────────────────
+    # The control_loop state machine will:
+    #   • slowly rise on casters to STATIC_CEILING (0.30)
+    #   • dwell BOUNDARY_SETTLE_S so MPC fully warm-starts on real IMU
+    #   • cross to DYNAMIC_FLOOR (0.31), MPC takes the wheels
+    #   • continue rising to HOME_HEIGHT (0.52)
+    print(f"\n🚀 Waking up — rising from {REST_HEIGHT:.2f} → {HOME_HEIGHT:.2f} m")
+    shared_state["target_height"] = HOME_HEIGHT
+
     print("""
     ================================================
     TASX TERMINAL CONTROL (ROS SLAM COMPATIBLE)
@@ -672,9 +881,33 @@ def main():
     [A]  Turn left +1 RPM         [D] Turn right -1
     [V]  Raise height +0.01m      [C] Lower height
     [X]  Emergency stop
-    [Q]  Quit & safe shutdown
+    [Q]  Quit & safe shutdown (lowers to rest first)
     ================================================
     """)
+
+    def graceful_descent_then_stop():
+        """Lower the robot to REST_HEIGHT, let the control_loop walk through
+        the dynamic→static transition with its built-in settle dwell, then
+        shut everything down once the body is crouched on the casters."""
+        print("\n🌙 Lowering to rest before shutdown…")
+        shared_state["target_vel"]       = 0.0
+        shared_state["turn_rpm"]         = 0.0
+        shared_state["nav_vel"]          = 0.0
+        shared_state["nav_turn"]         = 0.0
+        shared_state["nav_cmd_last_t"]   = 0.0
+        shared_state["target_height"]    = REST_HEIGHT
+
+        # Wait for the control_loop to walk through SETTLE_DOWN / CROSS_DOWN
+        # / STATIC_FALL and finally land at REST. Hard ceiling so we always
+        # exit eventually even if something jams.
+        descent_deadline = time.time() + 30.0
+        while time.time() < descent_deadline:
+            h     = shared_state.get("current_height", REST_HEIGHT)
+            phase = shared_state.get("transition_phase", "REST")
+            if phase == "REST" and h <= REST_HEIGHT + 0.005:
+                break
+            time.sleep(0.1)
+        shared_state["running"] = False
 
     last_key_t = time.time()
     while shared_state["running"]:
@@ -684,8 +917,7 @@ def main():
             if char:
                 char = char.lower()
                 if char in ("q", "\x03"):
-                    print("\nInitiating safe shutdown…")
-                    shared_state["running"] = False
+                    graceful_descent_then_stop()
                     break
                 elif char == "w":
                     shared_state["target_vel"] = 0.8
@@ -700,9 +932,9 @@ def main():
                     shared_state["turn_rpm"]   = -15.0
                     last_key_t = time.time()
                 elif char == "v":
-                    shared_state["target_height"] = min(0.52, shared_state["target_height"] + 0.01)
+                    shared_state["target_height"] = min(HOME_HEIGHT, shared_state["target_height"] + 0.01)
                 elif char == "c":
-                    shared_state["target_height"] = max(0.25, shared_state["target_height"] - 0.01)
+                    shared_state["target_height"] = max(REST_HEIGHT, shared_state["target_height"] - 0.01)
                 elif char == "x":
                     shared_state["target_vel"] = 0.0
                     shared_state["turn_rpm"]   = 0.0
