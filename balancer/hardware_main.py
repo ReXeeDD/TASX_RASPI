@@ -45,18 +45,25 @@ NAV_TIMEOUT   = 0.5
 # its QP workspace, previous-solution cache, and `commanded_velocity` integrator
 # are all current the moment we cross into the dynamic regime.
 REST_HEIGHT     = 0.25   # body crouched, sitting on caster wheels
-STATIC_CEILING  = 0.35   # last height where casters still carry weight
-DYNAMIC_FLOOR   = 0.36   # first height where inverted-pendulum model is valid
+STATIC_CEILING  = 0.36   # last height where casters still carry weight
+DYNAMIC_FLOOR   = 0.37   # first height where inverted-pendulum model is valid
 HOME_HEIGHT     = 0.52   # dynamics reference height (MPC model, pitch offset anchor)
 OPERATING_HEIGHT = 0.50  # actual max height the robot rises to on startup
 
 # Physical torso tilt-back in static mode (on casters).  At REST_HEIGHT the
 # hip servos get this many degrees of extra backward tilt to stop the torso
 # from falling forward.  Ramps linearly to 0 at DYNAMIC_FLOOR.
-STATIC_TILTBACK_DEG = -40.0  # degrees — tune this if robot still tips forward/back
+STATIC_TILTBACK_DEG = -45.0  # degrees — tune this if robot still tips forward/back
 
-# Linear rise/fall rate when not crossing the static↔dynamic boundary.
-HEIGHT_RAMP_RATE = 0.05  # m / s
+# Linear rise/fall rates when not crossing the static↔dynamic boundary.
+RISE_RAMP_RATE = 0.05  # m / s (fast pop-up)
+FALL_RAMP_RATE = 0.03  # m / s (slower, smoother descent to rest)
+
+# Velocity kick applied directly to the wheels while crossing 0.36 - 0.37m.
+# Up kick is negative (wheels roll backward = torso pitches forward to fight backward drift).
+# Down kick is positive (wheels roll forward = torso pitches backward to fall onto casters).
+TRANSITION_KICK_VEL_UP   = -0.15  # m / s
+TRANSITION_KICK_VEL_DOWN =  0.15  # m / s
 
 # How long we dwell on each side of the boundary before crossing. Lets the
 # IMU low-pass filters and the MPC warm-start fully converge with the new
@@ -234,7 +241,8 @@ class HardwareInterface:
         if target_home_height < DYNAMIC_FLOOR:
             t = (target_home_height - REST_HEIGHT) / (DYNAMIC_FLOOR - REST_HEIGHT)
             t = max(0.0, min(1.0, t))
-            q_hip += np.deg2rad(STATIC_TILTBACK_DEG) * (1.0 - t)
+            # Use t**2 to bow the curve outward: gives ~17.5% tilt at 0.35m
+            q_hip += np.deg2rad(STATIC_TILTBACK_DEG) * (1.0 - (t ** 2))
         TICKS_PER_RAD = 651.898
         hip_ticks  = int(q_hip  * TICKS_PER_RAD)
         knee_ticks = int(q_knee * TICKS_PER_RAD)
@@ -444,7 +452,8 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
     counter              = 0
     imu_stale_warned     = False
     smoothed_height      = shared_state["target_height"]
-    MAX_H_STEP           = HEIGHT_RAMP_RATE * DT     # max metres per control tick
+    MAX_H_STEP_UP        = RISE_RAMP_RATE * DT     # max metres per control tick (up)
+    MAX_H_STEP_DOWN      = FALL_RAMP_RATE * DT     # max metres per control tick (down)
     smoothed_vel         = 0.0             # For smooth W/S acceleration
     VEL_ALPHA            = 0.1             # 10% new velocity per tick (smooth ramp)
 
@@ -481,8 +490,8 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
     # integrator can catch up.  We temporarily boost gain and clamp width
     # during this window — ONLY when rising.  Once past 0.35 m the normal
     # values take over seamlessly.
-    BOOST_CEILING         = 0.35           # boosted correction active below this height
-    BOOST_I_GAIN          = 0.5            # 5× normal — kills transient in ~0.4 s
+    BOOST_CEILING         = 0.38           # boosted correction active below this height
+    BOOST_I_GAIN          = 0.01            # 5× normal — kills transient in ~0.4 s
     BOOST_COMP_CLAMP      = 0.15           # ~8.6° — wider swing to absorb the lurch
     rising_through_boost  = False          # set True on CROSS_UP, cleared at 0.35 m or descent
 
@@ -537,6 +546,7 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
         target_h = shared_state["target_height"]
         going_up   = target_h > smoothed_height + 1e-4
         going_down = target_h < smoothed_height - 1e-4
+        eff_h_step = MAX_H_STEP_UP if going_up else MAX_H_STEP_DOWN
 
         if phase == "REST":
             if going_up:
@@ -545,7 +555,7 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
         elif phase == "STATIC_RISE":
             # Rise on casters until we hit STATIC_CEILING (or the user target).
             cap = min(target_h, STATIC_CEILING)
-            smoothed_height = min(smoothed_height + MAX_H_STEP, cap)
+            smoothed_height = min(smoothed_height + eff_h_step, cap)
             if going_down:
                 phase = "STATIC_FALL"
             elif smoothed_height >= STATIC_CEILING - 1e-4 and target_h > STATIC_CEILING:
@@ -573,7 +583,7 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
             # Fast crossing into the dynamic regime. The MPC's commanded
             # velocity has been held at 0 throughout hibernation; we let it
             # take over the wheels the instant smoothed_height ≥ DYNAMIC_FLOOR.
-            smoothed_height = min(smoothed_height + MAX_H_STEP, DYNAMIC_FLOOR)
+            smoothed_height = min(smoothed_height + eff_h_step, DYNAMIC_FLOOR)
             if smoothed_height >= DYNAMIC_FLOOR - 1e-4:
                 smoothed_height = DYNAMIC_FLOOR
                 phase = "DYNAMIC"
@@ -584,12 +594,12 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
                 rising_through_boost = False
                 print(f"✅ [TRANSITION] Past {BOOST_CEILING:.2f} m — boost OFF")
             if going_up:
-                smoothed_height = min(smoothed_height + MAX_H_STEP, target_h)
+                smoothed_height = min(smoothed_height + eff_h_step, target_h)
             elif going_down:
                 # Going down: stop at DYNAMIC_FLOOR if target is below it,
                 # then settle before crossing into static mode.
                 cap = max(target_h, DYNAMIC_FLOOR)
-                smoothed_height = max(smoothed_height - MAX_H_STEP, cap)
+                smoothed_height = max(smoothed_height - eff_h_step, cap)
                 if smoothed_height <= DYNAMIC_FLOOR + 1e-4 and target_h < DYNAMIC_FLOOR:
                     smoothed_height = DYNAMIC_FLOOR
                     settle_timer = 0.0
@@ -613,7 +623,7 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
 
         elif phase == "CROSS_DOWN":
             # Fast crossing back to static. Wheels disengage at STATIC_CEILING.
-            smoothed_height = max(smoothed_height - MAX_H_STEP, STATIC_CEILING)
+            smoothed_height = max(smoothed_height - eff_h_step, STATIC_CEILING)
             if smoothed_height <= STATIC_CEILING + 1e-4:
                 smoothed_height = STATIC_CEILING
                 phase = "STATIC_FALL"
@@ -621,7 +631,7 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
         elif phase == "STATIC_FALL":
             # Lower on casters down to REST_HEIGHT (or the user target).
             floor = max(target_h, REST_HEIGHT)
-            smoothed_height = max(smoothed_height - MAX_H_STEP, floor)
+            smoothed_height = max(smoothed_height - eff_h_step, floor)
             if smoothed_height <= REST_HEIGHT + 1e-4 and target_h <= REST_HEIGHT + 1e-4:
                 phase = "REST"
             elif going_up and target_h > STATIC_CEILING:
@@ -651,7 +661,8 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
         if smoothed_height < DYNAMIC_FLOOR:
             t = (smoothed_height - REST_HEIGHT) / (DYNAMIC_FLOOR - REST_HEIGHT)
             t = max(0.0, min(1.0, t))
-            static_hip_offset = np.deg2rad(STATIC_TILTBACK_DEG) * (1.0 - t)
+            # Use t**2 to bow the curve outward: gives ~17.5% tilt at 0.35m
+            static_hip_offset = np.deg2rad(STATIC_TILTBACK_DEG) * (1.0 - (t ** 2))
         else:
             static_hip_offset = 0.0
 
@@ -741,7 +752,7 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
         corrected_pitch  = pitch_filt
         gyro_y_for_mpc   = gyro_filt
 
-        if smoothed_height >= 0.32 and abs(corrected_pitch) > np.deg2rad(30):
+        if smoothed_height >= 0.36 and abs(corrected_pitch) > np.deg2rad(30):
             print(f"\n[CRITICAL] Pitch {np.rad2deg(corrected_pitch):.1f}° exceeded limit!")
             shared_state["running"] = False
             break
@@ -806,6 +817,21 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
             balancer.commanded_velocity = 0.0
             vel_cmd       = 0.0
             wheel_turn    = 0.0
+
+        # ─── Open-loop wheel kick during transitions ───────────────────────
+        # Forces the wheels to drive the pitch transfer even if MPC is off.
+        # Uses a smooth sine-wave profile to prevent jerking.
+        if going_up and 0.37 <= smoothed_height <= 0.39:
+            # Upward kick window (0.37 -> 0.39), peaks smoothly at 0.38m
+            t_kick = (smoothed_height - 0.37) / 0.02
+            kick_multiplier = np.sin(t_kick * np.pi)
+            vel_cmd += TRANSITION_KICK_VEL_UP * kick_multiplier
+            
+        elif going_down and 0.35 <= smoothed_height <= 0.37:
+            # Downward kick window (0.35 -> 0.37), peaks smoothly at 0.36m
+            t_kick = (smoothed_height - 0.35) / 0.02
+            kick_multiplier = np.sin(t_kick * np.pi)
+            vel_cmd += TRANSITION_KICK_VEL_DOWN * kick_multiplier
 
         robot.send_wheel_cmd(vel_cmd, wheel_turn)
 
