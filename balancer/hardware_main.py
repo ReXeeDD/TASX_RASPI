@@ -28,7 +28,7 @@ ESP_BAUD   = 921600
 SERVO_BAUD = 1000000
 DT         = 0.02
 
-FIXED_IMU_TARE_DEG    = 3.27  # Tare persisted in BNO086 flash (via calibration sketch)
+FIXED_IMU_TARE_DEG    = 3.01  # Tare persisted in BNO086 flash (via calibration sketch)
 FIXED_IMU_TARE_RAD=np.deg2rad(FIXED_IMU_TARE_DEG)
 MECHANICAL_PITCH_OFFSET_RAD = 0.0
 
@@ -138,32 +138,78 @@ class HardwareInterface:
     HOMING_STEP_DT    = 0.02       # control tick for the ramp
 
     def smooth_home(self):
-        """Read current servo positions and slowly interpolate to 0.52 m home."""
-        print("🏠 Reading current servo positions…")
+        """Read current servo positions and slowly interpolate to 0.52 m home.
 
-        # --- enable torque first so servos hold while we read ---
+        Two important details that used to cause violent startup behaviour:
+
+        1) READ BEFORE TORQUE-ENABLE. Feetech encoders report position fine
+           with torque off, so we read first. If we enabled torque first, the
+           servo's PID would snap each joint from its physical resting pose
+           to whatever stale goal was sitting in register 0x2A from the last
+           run — that's the ~0.1 s violent buzz at startup.
+
+        2) PRE-SEED THE GOAL REGISTER WITH THE CURRENT POSITION. Then when
+           torque-enable does fire, the servo has nowhere to snap to (goal
+           already matches measured pos), so it engages silently.
+
+        Only after that do we run the slow linear ramp to the home stance.
+        Also note: we must NOT call self.update_leg_height(0.52) here — that
+        function sends positions as a side-effect and would defeat the ramp.
+        """
+        print("🏠 Reading current servo positions (torque still OFF)…")
+
+        # ── 1) Read current physical positions BEFORE enabling torque ──
+        current_positions = {}
+        for s_id in self.servo_ids:
+            status = None
+            for _ in range(3):                  # retry: serial reads can drop
+                status = self.servos.read_status(s_id)
+                if status and "pos" in status:
+                    break
+                time.sleep(0.01)
+            if status and "pos" in status:
+                current_positions[s_id] = status["pos"]
+                print(f"  Servo {s_id}: current={status['pos']}")
+            else:
+                # Read failed — fall back to known home tick. This is the
+                # safest assumption: if we don't know where the servo is, we
+                # at least won't pre-seed the goal with something arbitrary.
+                current_positions[s_id] = self.home_positions[s_id]
+                print(f"  Servo {s_id}: read FAILED → assuming {self.home_positions[s_id]}")
+            time.sleep(0.01)
+
+        # ── 2) Pre-seed goal register with current pos so torque-enable
+        #       has nothing to snap to.
+        print("📍 Pre-seeding goal=current to suppress torque-enable snap…")
+        for s_id in self.servo_ids:
+            self.servos.set_position(s_id, current_positions[s_id])
+            self.last_sent_pos[s_id] = current_positions[s_id]
+            time.sleep(0.005)
+
+        # ── 3) NOW enable torque. Goal == measured pos, so no jerk.
+        print("⚡ Enabling torque…")
         for s_id in self.servo_ids:
             self.servos.set_torque(s_id, True)
             time.sleep(0.005)
 
-        # --- compute the desired home tick positions ---
-        self.update_leg_height(0.52)          # populates self.last_sent_pos
-        goal_positions = dict(self.last_sent_pos)   # {1: val, 2: …}
-
-        # --- read where the servos actually are right now ---
-        current_positions = {}
+        # ── 4) Compute the final home-stance goal positions (NO send) ──
+        target_home_height = 0.52
+        q_hip, q_knee = inverse_kinematics_2d(
+            height=target_home_height, l1=0.25, l2=0.27, reverse_crouch=True
+        )
+        TICKS_PER_RAD = 651.898
+        hip_ticks  = int(q_hip  * TICKS_PER_RAD)
+        knee_ticks = int(q_knee * TICKS_PER_RAD)
+        goal_positions = {
+            1: self.home_positions[1] + hip_ticks,
+            2: self.home_positions[2] + hip_ticks,
+            3: self.home_positions[3] + knee_ticks,
+            4: self.home_positions[4] + knee_ticks,
+        }
         for s_id in self.servo_ids:
-            status = self.servos.read_status(s_id)
-            if status and "pos" in status:
-                current_positions[s_id] = status["pos"]
-                print(f"  Servo {s_id}: current={status['pos']}  → goal={goal_positions[s_id]}")
-            else:
-                # can't read → assume already at goal (safe fallback)
-                current_positions[s_id] = goal_positions[s_id]
-                print(f"  Servo {s_id}: read FAILED → assuming at goal {goal_positions[s_id]}")
-            time.sleep(0.01)
+            print(f"  Servo {s_id}: {current_positions[s_id]} → goal {goal_positions[s_id]}")
 
-        # --- linear ramp from current to goal ---
+        # ── 5) Linear ramp from current to goal ──
         steps = max(int(self.HOMING_DURATION_S / self.HOMING_STEP_DT), 1)
         print(f"🐢 Slowly homing over {self.HOMING_DURATION_S:.1f}s  ({steps} steps)…")
         for i in range(1, steps + 1):
@@ -172,13 +218,39 @@ class HardwareInterface:
                 pos = int(current_positions[s_id]
                           + alpha * (goal_positions[s_id] - current_positions[s_id]))
                 self.servos.set_position(s_id, pos)
+                self.last_sent_pos[s_id] = pos      # keep tracker in sync
             time.sleep(self.HOMING_STEP_DT)
 
-        # final snap to exact goal (in case of rounding drift)
-        for s_id in self.servo_ids:
-            self.servos.set_position(s_id, goal_positions[s_id])
-            self.last_sent_pos[s_id] = goal_positions[s_id]
-        print("✅ Homing complete — servos at 0.52 m")
+        # ── 6) Verify servos actually reached home — retry if stuck ──
+        POSITION_TOLERANCE = 30   # ticks — anything within this is "arrived"
+        MAX_RETRIES = 5
+        for attempt in range(MAX_RETRIES):
+            all_ok = True
+            for s_id in self.servo_ids:
+                self.servos.set_position(s_id, goal_positions[s_id])
+                time.sleep(0.005)
+            time.sleep(0.3)   # give servos time to settle
+
+            for s_id in self.servo_ids:
+                status = self.servos.read_status(s_id)
+                if status and "pos" in status:
+                    error = abs(status["pos"] - goal_positions[s_id])
+                    if error > POSITION_TOLERANCE:
+                        all_ok = False
+                        print(f"  ⚠️  Servo {s_id}: at {status['pos']}, "
+                              f"goal {goal_positions[s_id]}, error {error} ticks")
+                time.sleep(0.01)
+
+            if all_ok:
+                print(f"✅ Homing complete — servos verified at 0.52 m")
+                break
+            else:
+                print(f"  🔄 Retrying homing (attempt {attempt+2}/{MAX_RETRIES+1})…")
+        else:
+            print("⚠️  Homing: some servos may not have reached target — continuing anyway")
+
+    _resend_counter = 0
+    RESEND_EVERY_N  = 25   # re-send every 25th call (~0.5s) to fix dropped packets
 
     def update_leg_height(self, target_height):
         q_hip, q_knee = inverse_kinematics_2d(
@@ -193,9 +265,12 @@ class HardwareInterface:
             3: self.home_positions[3] + knee_ticks,
             4: self.home_positions[4] + knee_ticks,
         }
+        self._resend_counter += 1
+        force_resend = (self._resend_counter % self.RESEND_EVERY_N == 0)
+
         if self.servos.ser:
             for s_id, pos in targets.items():
-                if pos != self.last_sent_pos[s_id]:
+                if pos != self.last_sent_pos[s_id] or force_resend:
                     self.servos.set_position(s_id, pos)
                     self.last_sent_pos[s_id] = pos
                     time.sleep(0.001)
@@ -337,8 +412,8 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
     # ===================== TWO-STAGE AUTO-TARE SYSTEM ========================
     # Stage 1: Fast integrator — quickly finds the balance correction
     drift_comp_pitch     = 0.0
-    DRIFT_I_GAIN         = 0.1            # 10x faster — fixes drift in ~2s
-    DRIFT_COMP_CLAMP     = 0.05            # ~2.86° max integrator swing (radians)
+    DRIFT_I_GAIN         = 0.1           # 10x faster — fixes drift in ~2s
+    DRIFT_COMP_CLAMP     = 0.06            # ~3.438° max integrator swing (radians)
 
     # Stage 2: Permanent tare adjustment — when the integrator consistently
     # holds a correction for TARE_ABSORB_TIME seconds, we know the drift is
@@ -353,7 +428,7 @@ def control_loop(robot: HardwareInterface, balancer: MPCBalancer):
     pos_ref               = 0.0            # reference encoder position (reset on direction change)
     pos_ref_set           = False
     POS_DRIFT_LIMIT       = 0.15           # metres — if robot rolls this far, it's clearly drifting
-    POS_DRIFT_CORRECTION  = 0.005          # radians (~0.29°) immediate tare correction per trigger
+    POS_DRIFT_CORRECTION  = 0.005         # radians (~0.29°) immediate tare correction per trigger
 
     # IMU low-pass filter state — quiet down twitchy wheel commands without
     # adding meaningful phase lag in the balancing band (~1 Hz).

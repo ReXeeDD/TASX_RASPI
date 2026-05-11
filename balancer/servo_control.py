@@ -8,17 +8,28 @@ class FeetechDriver:
         self.ser = None
         try:
             self.ser = serial.Serial(port, baud, timeout=0.02, write_timeout=0.02)
-            print(f"? Feetech Driver connected on {port}")
+            print(f"✅ Feetech Driver connected on {port}")
         except Exception as e:
-            print(f"? Serial Error: {e}")
+            print(f"❌ Serial Error: {e}")
 
-    def _send_packet(self, data):
-        """Builds and sends the raw byte packet with checksum."""
+    def _send_packet(self, data, expect_response=False):
+        """Builds and sends the raw byte packet with checksum.
+        
+        On Feetech half-duplex bus, every WRITE instruction generates a
+        status response from the servo. If we don't clear those responses,
+        the serial buffer fills with garbage and corrupts future reads.
+        """
         if self.ser and self.ser.is_open:
             checksum = ~(sum(data) & 0xFF) & 0xFF
             packet = bytearray([0xFF, 0xFF] + data + [checksum])
             try:
+                self.ser.reset_input_buffer()   # clear any stale responses
                 self.ser.write(packet)
+                self.ser.flush()                # ensure bytes are sent
+                if not expect_response:
+                    # Give servo time to process + respond, then discard its reply
+                    time.sleep(0.0015)
+                    self.ser.reset_input_buffer()
             except Exception:
                 pass
 
@@ -45,12 +56,13 @@ class FeetechDriver:
         """Reads position, speed, load, and temp (Starts at Address 42, reads 22 bytes)."""
         if not self.ser: return None
         try:
-            self.ser.reset_input_buffer()
             data = [s_id, 0x04, 0x02, 42, 22]
-            self._send_packet(data)
+            self._send_packet(data, expect_response=True)
             
+            # Wait for the response to arrive
+            time.sleep(0.003)
             resp = self.ser.read(28)
-            if len(resp) == 28 and resp[0] == 0xFF and resp[1] == 0xFF and resp[2] == s_id:
+            if len(resp) >= 28 and resp[0] == 0xFF and resp[1] == 0xFF and resp[2] == s_id:
                 db = resp[5:27]
                 # Process load (bit 10 is direction)
                 load_raw = db[18] | (db[19] << 8)
@@ -66,3 +78,4 @@ class FeetechDriver:
         except Exception:
             pass
         return None
+
